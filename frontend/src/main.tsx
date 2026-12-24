@@ -20,7 +20,16 @@ import { StrictMode, type ChangeEvent, type FormEvent, useEffect, useMemo, useSt
 import { createRoot } from "react-dom/client";
 import { api, clearSession, login, logout, storedSession, UNAUTHORIZED_EVENT, type PlaybookPayload, type Session } from "./api";
 import "./styles.css";
-import type { CoverageItem, HuntSession, MitreTechnique, Playbook, PlaybookImportResult } from "./types";
+import type {
+  CoverageItem,
+  ElasticIntegration,
+  HuntRun,
+  HuntSchedule,
+  HuntSession,
+  MitreTechnique,
+  Playbook,
+  PlaybookImportResult,
+} from "./types";
 
 type StepStatus = HuntSession["steps"][number]["status"];
 type SessionStatus = HuntSession["status"];
@@ -51,9 +60,35 @@ const emptyPlaybook = {
   queriesText: "Sigma | title: Suspicious activity",
 };
 
+const emptyScheduleForm = {
+  playbook_id: 0,
+  name: "",
+  cron: "0 * * * *",
+  timezone: "UTC",
+  analyst: "Scheduled Analyst",
+  scope: "Scheduled hunt scope",
+  index_pattern: "",
+  lookback_hours: 24,
+  max_results: 50,
+  enabled: true,
+};
+
+// SQLite returns naive UTC timestamps; append Z so the browser does not read them as local time.
+function formatWhen(value: string | null): string {
+  if (!value) return "never";
+  const normalized = /(Z|[+-]\d{2}:?\d{2})$/.test(value) ? value : `${value}Z`;
+  const date = new Date(normalized);
+  return Number.isNaN(date.getTime()) ? value : date.toLocaleString();
+}
+
 function App() {
   const [playbooks, setPlaybooks] = useState<Playbook[]>([]);
   const [sessions, setSessions] = useState<HuntSession[]>([]);
+  const [schedules, setSchedules] = useState<HuntSchedule[]>([]);
+  const [scheduleRuns, setScheduleRuns] = useState<HuntRun[]>([]);
+  const [selectedScheduleId, setSelectedScheduleId] = useState<number | null>(null);
+  const [elasticStatus, setElasticStatus] = useState<ElasticIntegration | null>(null);
+  const [scheduleForm, setScheduleForm] = useState({ ...emptyScheduleForm });
   const [coverage, setCoverage] = useState<CoverageItem[]>([]);
   const [selectedSessionId, setSelectedSessionId] = useState<number | null>(null);
   const [selectedPlaybookId, setSelectedPlaybookId] = useState<number | null>(null);
@@ -78,16 +113,21 @@ function App() {
   const load = async () => {
     setLoading(true);
     try {
-      const [playbookData, sessionData, coverageData] = await Promise.all([
+      const [playbookData, sessionData, coverageData, scheduleData, elasticData] = await Promise.all([
         api.playbooks(),
         api.sessions(),
         api.coverage(),
+        api.schedules(),
+        api.elasticStatus(),
       ]);
       setPlaybooks(playbookData);
       setSessions(sessionData);
       setCoverage(coverageData);
+      setSchedules(scheduleData);
+      setElasticStatus(elasticData);
       setSelectedSessionId((current) => current ?? sessionData[0]?.id ?? null);
       setSelectedPlaybookId((current) => current ?? playbookData[0]?.id ?? null);
+      setSelectedScheduleId((current) => current ?? scheduleData[0]?.id ?? null);
       setStepNotes(Object.fromEntries(sessionData.flatMap((session) => session.steps.map((step) => [step.id, step.notes]))));
       setEvidenceDrafts(
         Object.fromEntries(
@@ -128,6 +168,36 @@ function App() {
     () => playbooks.find((playbook) => playbook.id === selectedPlaybookId) ?? playbooks[0],
     [selectedPlaybookId, playbooks],
   );
+
+  const selectedSchedule = useMemo(
+    () => schedules.find((schedule) => schedule.id === selectedScheduleId) ?? schedules[0] ?? null,
+    [selectedScheduleId, schedules],
+  );
+
+  useEffect(() => {
+    if (playbooks.length && !playbooks.some((playbook) => playbook.id === scheduleForm.playbook_id)) {
+      setScheduleForm((current) => ({ ...current, playbook_id: playbooks[0].id }));
+    }
+  }, [playbooks, scheduleForm.playbook_id]);
+
+  useEffect(() => {
+    if (selectedScheduleId == null) {
+      setScheduleRuns([]);
+      return;
+    }
+    let cancelled = false;
+    api
+      .runs(selectedScheduleId)
+      .then((data) => {
+        if (!cancelled) setScheduleRuns(data);
+      })
+      .catch((err) => {
+        if (!cancelled) setError(err instanceof Error ? err.message : "Could not load run history");
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedScheduleId, schedules]);
 
   useEffect(() => {
     if (selectedSession) {
@@ -405,6 +475,134 @@ function App() {
     );
   };
 
+  const saveSchedule = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    const playbookId = scheduleForm.playbook_id || playbooks[0]?.id;
+    if (!playbookId) {
+      setError("Create or import a playbook before adding a schedule");
+      return;
+    }
+    const payload = {
+      playbook_id: playbookId,
+      name: scheduleForm.name,
+      cron: scheduleForm.cron,
+      timezone: scheduleForm.timezone,
+      analyst: scheduleForm.analyst,
+      scope: scheduleForm.scope,
+      index_pattern: scheduleForm.index_pattern.trim() || null,
+      lookback_hours: Number(scheduleForm.lookback_hours),
+      max_results: Number(scheduleForm.max_results),
+      enabled: scheduleForm.enabled,
+    };
+    await run(
+      "schedule-save",
+      async () => {
+        const created = await api.createSchedule(payload);
+        setSelectedScheduleId(created.id);
+        setScheduleForm((current) => ({ ...emptyScheduleForm, playbook_id: current.playbook_id }));
+        await load();
+        return `Schedule "${created.name}" saved; next run ${formatWhen(created.next_run_at)}`;
+      },
+      "Schedule saved.",
+    );
+  };
+
+  const runScheduleNow = async (scheduleId: number) => {
+    await run(
+      `schedule-run-${scheduleId}`,
+      async () => {
+        const result = await api.runSchedule(scheduleId);
+        setSelectedScheduleId(scheduleId);
+        await load();
+        if (result.session_id) {
+          setSelectedSessionId(result.session_id);
+          document.getElementById("session-panel")?.scrollIntoView({ behavior: "smooth", block: "start" });
+        }
+        return result.status === "completed"
+          ? `Run #${result.id} completed: ${result.message}`
+          : `Run #${result.id} failed: ${result.error}`;
+      },
+      "Schedule run finished.",
+    );
+  };
+
+  const toggleSchedule = async (schedule: HuntSchedule) => {
+    const payload = {
+      playbook_id: schedule.playbook_id,
+      name: schedule.name,
+      cron: schedule.cron,
+      timezone: schedule.timezone,
+      analyst: schedule.analyst,
+      scope: schedule.scope,
+      index_pattern: schedule.index_pattern,
+      lookback_hours: schedule.lookback_hours,
+      max_results: schedule.max_results,
+      enabled: !schedule.enabled,
+    };
+    await run(
+      `schedule-toggle-${schedule.id}`,
+      async () => {
+        const updated = await api.updateSchedule(schedule.id, payload);
+        await load();
+        return updated.enabled ? `Schedule "${updated.name}" resumed.` : `Schedule "${updated.name}" paused.`;
+      },
+      "Schedule updated.",
+    );
+  };
+
+  const removeSchedule = async (schedule: HuntSchedule) => {
+    if (!confirm(`Delete schedule "${schedule.name}" and its run history?`)) return;
+    await run(
+      `schedule-delete-${schedule.id}`,
+      async () => {
+        await api.deleteSchedule(schedule.id);
+        if (selectedScheduleId === schedule.id) setSelectedScheduleId(null);
+        await load();
+        return `Schedule "${schedule.name}" deleted; its sessions were kept.`;
+      },
+      "Schedule deleted.",
+    );
+  };
+
+  const runDueSchedules = async () => {
+    await run(
+      "schedule-tick",
+      async () => {
+        const result = await api.tickSchedules();
+        await load();
+        if (result.busy) return "A scheduler tick is already running; no schedule was started.";
+        if (!result.ran) return "No schedules are due right now.";
+        return `Started ${result.ran} scheduled run(s).`;
+      },
+      "Scheduler tick finished.",
+    );
+  };
+
+  const importFindingsFile = async (event: ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0];
+    event.target.value = "";
+    if (!file || !selectedSession) return;
+    await run(
+      "findings-import",
+      async () => {
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(await file.text());
+        } catch {
+          throw new Error("The selected file is not valid JSON.");
+        }
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+          throw new Error("The selected file must contain one security-findings bundle object.");
+        }
+        const result = await api.importFindings(selectedSession.id, parsed as Record<string, unknown>);
+        await load();
+        setSelectedSessionId(selectedSession.id);
+        return `Imported ${result.created} finding(s) as evidence from ${result.source_tool}, skipped ${result.skipped}.`;
+      },
+      "Findings imported.",
+    );
+  };
+
   return (
     <main>
       <header className="topbar">
@@ -553,7 +751,7 @@ function App() {
           </form>
         </section>
 
-        <section className="panel">
+        <section className="panel" id="session-panel">
           <div className="panel-header">
             <div>
               <p className="eyebrow">Session Management</p>
@@ -697,6 +895,22 @@ function App() {
                     {busy === "evidence-add" ? <Loader2 size={16} className="spin" /> : <Save size={16} />}
                     Save evidence
                   </button>
+                  <button
+                    type="button"
+                    className="button secondary inline"
+                    onClick={() => document.getElementById("findings-import")?.click()}
+                    disabled={busy === "findings-import"}
+                  >
+                    {busy === "findings-import" ? <Loader2 size={16} className="spin" /> : <Upload size={16} />}
+                    Import findings bundle
+                  </button>
+                  <input
+                    id="findings-import"
+                    type="file"
+                    accept=".json,application/json"
+                    style={{ display: "none" }}
+                    onChange={(event) => void importFindingsFile(event)}
+                  />
                 </form>
                 <div className="evidence-list">
                   <h3>Evidence log</h3>
@@ -725,6 +939,221 @@ function App() {
             <div className="empty-state">Start a playbook to create the first hunt session.</div>
           )}
         </section>
+      </section>
+
+      <section className="panel schedule-panel" id="schedules">
+        <div className="panel-header">
+          <div>
+            <p className="eyebrow">Automation</p>
+            <h2>Scheduled hunts</h2>
+          </div>
+          <div className="action-row">
+            <span className="muted">
+              {elasticStatus?.configured
+                ? `Elasticsearch: ${elasticStatus.endpoint ?? "misconfigured"} (${elasticStatus.default_index})`
+                : "Elasticsearch not configured"}
+            </span>
+            <button
+              type="button"
+              className="button secondary inline"
+              onClick={() => void runDueSchedules()}
+              disabled={busy === "schedule-tick"}
+            >
+              {busy === "schedule-tick" ? <Loader2 size={16} className="spin" /> : <Play size={16} />}
+              Run due now
+            </button>
+          </div>
+        </div>
+        {elasticStatus?.error && <div className="alert">Elasticsearch configuration: {elasticStatus.error}</div>}
+
+        <div className="schedule-list">
+          {schedules.length === 0 && (
+            <div className="empty-state">
+              No schedules yet. Pick a playbook below; queries with the Elastic platform will run and become evidence.
+            </div>
+          )}
+          {schedules.map((schedule) => (
+            <article
+              key={schedule.id}
+              className={schedule.id === selectedSchedule?.id ? "schedule-item active" : "schedule-item"}
+              onClick={() => setSelectedScheduleId(schedule.id)}
+            >
+              <div>
+                <span className={`task-status ${schedule.enabled ? "completed" : "archived"}`}>
+                  {schedule.enabled ? "enabled" : "paused"}
+                </span>
+                <strong>{schedule.name}</strong>
+                <small>
+                  {schedule.playbook.title} | {schedule.cron} ({schedule.timezone})
+                </small>
+              </div>
+              <div className="schedule-meta">
+                <span>Next: {formatWhen(schedule.next_run_at)}</span>
+                <span>Last: {formatWhen(schedule.last_run_at)}</span>
+                <span>
+                  {schedule.lookback_hours}h lookback | max {schedule.max_results}
+                </span>
+              </div>
+              <div className="action-row">
+                <button
+                  type="button"
+                  className="button secondary inline"
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    void runScheduleNow(schedule.id);
+                  }}
+                  disabled={busy === `schedule-run-${schedule.id}`}
+                >
+                  {busy === `schedule-run-${schedule.id}` ? <Loader2 size={16} className="spin" /> : <Play size={16} />}
+                  Run now
+                </button>
+                <button
+                  type="button"
+                  className="button secondary inline"
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    void toggleSchedule(schedule);
+                  }}
+                  disabled={busy === `schedule-toggle-${schedule.id}`}
+                >
+                  {schedule.enabled ? "Pause" : "Resume"}
+                </button>
+                <button
+                  type="button"
+                  className="button danger inline"
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    void removeSchedule(schedule);
+                  }}
+                  disabled={busy === `schedule-delete-${schedule.id}`}
+                >
+                  <Trash2 size={16} />
+                  Delete
+                </button>
+              </div>
+            </article>
+          ))}
+        </div>
+
+        <form className="form-grid schedule-form" onSubmit={(event) => void saveSchedule(event)}>
+          <select
+            value={scheduleForm.playbook_id}
+            onChange={(event) => setScheduleForm((current) => ({ ...current, playbook_id: Number(event.target.value) }))}
+            required
+          >
+            {playbooks.map((playbook) => (
+              <option key={playbook.id} value={playbook.id}>
+                {playbook.title}
+              </option>
+            ))}
+          </select>
+          <input
+            value={scheduleForm.name}
+            onChange={(event) => setScheduleForm((current) => ({ ...current, name: event.target.value }))}
+            placeholder="Schedule name"
+            required
+          />
+          <input
+            value={scheduleForm.cron}
+            onChange={(event) => setScheduleForm((current) => ({ ...current, cron: event.target.value }))}
+            placeholder="Cron, e.g. 0 * * * *"
+            required
+          />
+          <input
+            value={scheduleForm.timezone}
+            onChange={(event) => setScheduleForm((current) => ({ ...current, timezone: event.target.value }))}
+            placeholder="Timezone: UTC or +07:00"
+            required
+          />
+          <input
+            value={scheduleForm.index_pattern}
+            onChange={(event) => setScheduleForm((current) => ({ ...current, index_pattern: event.target.value }))}
+            placeholder="Index pattern (optional)"
+          />
+          <input
+            type="number"
+            min={1}
+            max={720}
+            value={scheduleForm.lookback_hours}
+            onChange={(event) => setScheduleForm((current) => ({ ...current, lookback_hours: Number(event.target.value) }))}
+            placeholder="Lookback hours"
+            required
+          />
+          <input
+            type="number"
+            min={1}
+            max={1000}
+            value={scheduleForm.max_results}
+            onChange={(event) => setScheduleForm((current) => ({ ...current, max_results: Number(event.target.value) }))}
+            placeholder="Max results per run"
+            required
+          />
+          <input
+            value={scheduleForm.analyst}
+            onChange={(event) => setScheduleForm((current) => ({ ...current, analyst: event.target.value }))}
+            placeholder="Analyst"
+          />
+          <input
+            value={scheduleForm.scope}
+            onChange={(event) => setScheduleForm((current) => ({ ...current, scope: event.target.value }))}
+            placeholder="Scope"
+          />
+          <label className="checkbox-row">
+            <input
+              type="checkbox"
+              checked={scheduleForm.enabled}
+              onChange={(event) => setScheduleForm((current) => ({ ...current, enabled: event.target.checked }))}
+            />
+            Enabled
+          </label>
+          <div className="action-row">
+            <button className="button inline" disabled={busy === "schedule-save" || !playbooks.length}>
+              {busy === "schedule-save" ? <Loader2 size={16} className="spin" /> : <Save size={16} />}
+              Create schedule
+            </button>
+          </div>
+        </form>
+
+        {selectedSchedule && (
+          <>
+            <div className="panel-header schedule-history-head">
+              <div>
+                <p className="eyebrow">Run history</p>
+                <h3>{selectedSchedule.name}</h3>
+              </div>
+            </div>
+            <div className="run-list">
+              {scheduleRuns.length === 0 && <p className="muted">No runs yet for this schedule.</p>}
+              {scheduleRuns.map((item) => (
+                <article key={item.id} className={`run-item ${item.status}`}>
+                  <div className="run-head">
+                    <span className={`task-status ${item.status}`}>{item.status}</span>
+                    <strong>Run #{item.id}</strong>
+                    <small>
+                      {item.trigger} | {formatWhen(item.started_at)} | queries {item.queries_executed} | matched{" "}
+                      {item.matched_total} | evidence {item.evidence_created}
+                    </small>
+                  </div>
+                  {(item.error || item.message) && (
+                    <p>{item.error ? `Error: ${item.error}` : item.message}</p>
+                  )}
+                  {item.session_id && (
+                    <button
+                      type="button"
+                      className="button secondary inline"
+                      onClick={() => {
+                        setSelectedSessionId(item.session_id as number);
+                        document.getElementById("session-panel")?.scrollIntoView({ behavior: "smooth", block: "start" });
+                      }}
+                    >
+                      Open session
+                    </button>
+                  )}
+                </article>
+              ))}
+            </div>
+          </>
+        )}
       </section>
 
       <section className="coverage-panel">

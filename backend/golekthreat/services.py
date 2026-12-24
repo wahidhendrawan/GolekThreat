@@ -5,8 +5,10 @@ from fastapi import HTTPException
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, joinedload
 
+from .findings_io import BundleValidationError, parse_bundle_import
 from .models import (
     EvidenceItem,
+    HuntSchedule,
     HuntSession,
     Playbook,
     PlaybookQuery,
@@ -19,10 +21,13 @@ from .schemas import (
     EvidenceUpdate,
     HuntSessionCreate,
     HuntSessionUpdate,
+    ImportedFindingRead,
     ImportedPlaybook,
     PlaybookCreate,
     PlaybookImportResult,
     PlaybookUpdate,
+    SecurityFindingsImportRequest,
+    SecurityFindingsImportResult,
     SessionStepUpdate,
 )
 
@@ -189,15 +194,24 @@ def delete_playbook(db: Session, playbook_id: int) -> None:
                 "Playbook has hunt sessions. Delete those sessions before deleting the playbook."
             ),
         )
+    if db.query(HuntSchedule).filter(HuntSchedule.playbook_id == playbook_id).first():
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "Playbook has hunt schedules. Delete those schedules before deleting the playbook."
+            ),
+        )
     db.delete(playbook)
     db.commit()
 
 
-def start_session(db: Session, payload: HuntSessionCreate) -> HuntSession:
+def start_session(
+    db: Session, payload: HuntSessionCreate, *, title: str | None = None
+) -> HuntSession:
     playbook = get_playbook(db, payload.playbook_id)
     session = HuntSession(
         playbook_id=playbook.id,
-        title=f"Hunt: {playbook.title}",
+        title=title or f"Hunt: {playbook.title}",
         analyst=payload.analyst,
         scope=payload.scope,
         status=SessionStatus.running,
@@ -320,12 +334,80 @@ def coverage(db: Session) -> list[dict[str, str | int]]:
     ]
 
 
+def import_security_findings(
+    db: Session,
+    session_id: int,
+    payload: SecurityFindingsImportRequest,
+) -> SecurityFindingsImportResult:
+    """Attach a validated security-findings v0.1 bundle to a session as evidence.
+
+    One finding becomes one evidence item whose artifact reference is
+    ``security-findings:<finding id>``. Findings already attached to the session
+    (same artifact reference) are skipped, so re-importing a bundle is safe.
+    ``dry_run`` validates and reports the planned actions without writing.
+    """
+    get_session(db, session_id)
+    try:
+        bundle, mapped = parse_bundle_import(payload.bundle)
+    except BundleValidationError as exc:
+        raise HTTPException(
+            status_code=422,
+            detail=f"Invalid security-findings bundle: {exc}",
+        ) from None
+
+    existing = {
+        row[0]
+        for row in db.query(EvidenceItem.artifact_ref).filter(EvidenceItem.session_id == session_id)
+    }
+    items: list[ImportedFindingRead] = []
+    to_create: list[EvidenceItem] = []
+    for finding, evidence in mapped:
+        reference = evidence.artifact_ref
+        if reference in existing:
+            action = "skipped"
+        else:
+            action = "created"
+            existing.add(reference)
+            to_create.append(EvidenceItem(session_id=session_id, **evidence.model_dump()))
+        items.append(
+            ImportedFindingRead(
+                finding_id=finding.id,
+                title=finding.title,
+                severity=finding.severity,
+                artifact_ref=reference,
+                action=action,
+            )
+        )
+
+    if not payload.dry_run and to_create:
+        db.add_all(to_create)
+        db.commit()
+
+    return SecurityFindingsImportResult(
+        session_id=session_id,
+        source_tool=bundle.source.tool,
+        bundle_generated_at=bundle.generated_at,
+        findings_total=len(bundle.findings),
+        evidence_total=len(bundle.evidence),
+        created=sum(1 for item in items if item.action == "created"),
+        skipped=sum(1 for item in items if item.action == "skipped"),
+        dry_run=payload.dry_run,
+        items=items,
+    )
+
+
+def _markdown_evidence_line(item: EvidenceItem) -> str:
+    reference = item.artifact_ref or "no artifact reference"
+    lines = item.note.splitlines() or [""]
+    if len(lines) == 1:
+        return f"- **{item.title}**: {lines[0]} ({reference})"
+    body = "\n".join(f"  {line}" for line in lines)
+    return f"- **{item.title}**:\n{body}\n  ({reference})"
+
+
 def render_markdown_report(session: HuntSession) -> str:
     evidence = (
-        "\n".join(
-            f"- **{item.title}**: {item.note} ({item.artifact_ref or 'no artifact reference'})"
-            for item in session.evidence
-        )
+        "\n".join(_markdown_evidence_line(item) for item in session.evidence)
         or "- No evidence recorded."
     )
     steps = "\n".join(

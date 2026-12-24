@@ -1,7 +1,8 @@
 from datetime import UTC, datetime
 from enum import Enum
 
-from sqlalchemy import DateTime, Enum as SqlEnum, ForeignKey, Integer, String, Text
+from sqlalchemy import Boolean, DateTime, ForeignKey, Integer, String, Text
+from sqlalchemy import Enum as SqlEnum
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from .db import Base
@@ -32,6 +33,17 @@ class Role(str, Enum):
     viewer = "viewer"  # read everything
     analyst = "analyst"  # run hunts: create and edit playbooks, sessions, steps, evidence
     admin = "admin"  # also delete playbooks and manage users
+
+
+class RunTrigger(str, Enum):
+    manual = "manual"
+    scheduled = "scheduled"
+
+
+class RunStatus(str, Enum):
+    running = "running"
+    completed = "completed"
+    failed = "failed"
 
 
 class User(Base):
@@ -89,6 +101,7 @@ class Playbook(Base):
         back_populates="playbook", cascade="all, delete-orphan"
     )
     sessions: Mapped[list["HuntSession"]] = relationship(back_populates="playbook")
+    schedules: Mapped[list["HuntSchedule"]] = relationship(back_populates="playbook")
 
 
 class PlaybookStep(Base):
@@ -173,3 +186,63 @@ class EvidenceItem(Base):
     )
 
     session: Mapped[HuntSession] = relationship(back_populates="evidence")
+
+
+class HuntSchedule(Base):
+    """A recurring hunt: a playbook plus when and how to run its queries."""
+
+    __tablename__ = "hunt_schedules"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    playbook_id: Mapped[int] = mapped_column(ForeignKey("playbooks.id"), index=True)
+    name: Mapped[str] = mapped_column(String(200))
+    cron: Mapped[str] = mapped_column(String(120))
+    timezone: Mapped[str] = mapped_column(String(16), default="UTC")
+    analyst: Mapped[str] = mapped_column(String(120), default="Scheduled Hunt")
+    scope: Mapped[str] = mapped_column(Text, default="Not defined")
+    # None means "use GOLEK_ELASTIC_INDEX"; a schedule may narrow it to its own pattern.
+    index_pattern: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    lookback_hours: Mapped[int] = mapped_column(Integer, default=24)
+    max_results: Mapped[int] = mapped_column(Integer, default=100)
+    enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    next_run_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_run_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=lambda: datetime.now(UTC)
+    )
+
+    playbook: Mapped[Playbook] = relationship(back_populates="schedules")
+    runs: Mapped[list["HuntRun"]] = relationship(
+        back_populates="schedule",
+        cascade="all, delete-orphan",
+        order_by="HuntRun.started_at.desc()",
+    )
+
+
+class HuntRun(Base):
+    """One execution of a schedule, kept as run history next to its hunt session."""
+
+    __tablename__ = "hunt_runs"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    schedule_id: Mapped[int] = mapped_column(
+        ForeignKey("hunt_schedules.id", ondelete="CASCADE"), index=True
+    )
+    # Sessions can be deleted on their own; the run record survives with a null link.
+    session_id: Mapped[int | None] = mapped_column(
+        ForeignKey("hunt_sessions.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    trigger: Mapped[RunTrigger] = mapped_column(SqlEnum(RunTrigger), default=RunTrigger.manual)
+    status: Mapped[RunStatus] = mapped_column(SqlEnum(RunStatus), default=RunStatus.running)
+    started_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=lambda: datetime.now(UTC)
+    )
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    queries_executed: Mapped[int] = mapped_column(Integer, default=0)
+    matched_total: Mapped[int] = mapped_column(Integer, default=0)
+    evidence_created: Mapped[int] = mapped_column(Integer, default=0)
+    message: Mapped[str] = mapped_column(Text, default="")
+    error: Mapped[str] = mapped_column(Text, default="")
+
+    schedule: Mapped[HuntSchedule] = relationship(back_populates="runs")
+    session: Mapped[HuntSession | None] = relationship()

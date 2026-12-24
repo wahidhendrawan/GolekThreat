@@ -1,3 +1,4 @@
+import asyncio
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 
@@ -21,16 +22,35 @@ from .auth import (
 )
 from .config import settings
 from .db import Base, SessionLocal, engine, get_db
+from .elastic import elastic_integration_status
 from .models import Role, User
 from .reports import render_html_report
+from .scheduling import (
+    create_schedule,
+    delete_schedule,
+    get_run,
+    get_schedule,
+    list_runs,
+    list_schedules,
+    run_schedule,
+    scheduler_loop,
+    tick_schedules,
+    update_schedule,
+)
 from .schemas import (
     CoverageItem,
+    ElasticIntegrationRead,
     EvidenceCreate,
     EvidenceRead,
     EvidenceUpdate,
+    HuntRunRead,
+    HuntScheduleCreate,
+    HuntScheduleRead,
+    HuntScheduleUpdate,
     HuntSessionCreate,
     HuntSessionRead,
     HuntSessionUpdate,
+    HuntTickResult,
     LoginRequest,
     LoginResponse,
     MeRead,
@@ -39,6 +59,8 @@ from .schemas import (
     PlaybookImportResult,
     PlaybookRead,
     PlaybookUpdate,
+    SecurityFindingsImportRequest,
+    SecurityFindingsImportResult,
     SessionStepRead,
     SessionStepUpdate,
     UserCreate,
@@ -55,6 +77,7 @@ from .services import (
     get_playbook,
     get_session,
     import_playbooks,
+    import_security_findings,
     list_playbooks,
     list_sessions,
     render_markdown_report,
@@ -84,7 +107,19 @@ async def lifespan(_: FastAPI):
         bootstrap_admin(db)
     finally:
         db.close()
-    yield
+    stop_event = asyncio.Event()
+    scheduler_task: asyncio.Task[None] | None = None
+    if settings.golek_scheduler_enabled:
+        scheduler_task = asyncio.create_task(scheduler_loop(stop_event))
+    try:
+        yield
+    finally:
+        if scheduler_task is not None:
+            stop_event.set()
+            try:
+                await asyncio.wait_for(scheduler_task, timeout=5)
+            except (TimeoutError, asyncio.CancelledError):
+                scheduler_task.cancel()
 
 
 app = FastAPI(
@@ -291,6 +326,90 @@ def api_update_evidence(evidence_id: int, payload: EvidenceUpdate, db: Session =
 def api_delete_evidence(evidence_id: int, db: Session = Depends(get_db)) -> Response:
     delete_evidence(db, evidence_id)
     return Response(status_code=204)
+
+
+@router.post(
+    "/sessions/{session_id}/evidence/import",
+    response_model=SecurityFindingsImportResult,
+    dependencies=[analyst],
+)
+def api_import_security_findings(
+    session_id: int,
+    payload: SecurityFindingsImportRequest,
+    db: Session = Depends(get_db),
+) -> SecurityFindingsImportResult:
+    """Import a security-findings v0.1 bundle as evidence on one hunt session."""
+    return import_security_findings(db, session_id, payload)
+
+
+@router.get("/integrations/elasticsearch", response_model=ElasticIntegrationRead)
+def api_elasticsearch_status() -> dict:
+    """Show the Elasticsearch allowlist and bounds (never the API key)."""
+    return elastic_integration_status(settings)
+
+
+@router.get("/schedules", response_model=list[HuntScheduleRead])
+def api_list_schedules(db: Session = Depends(get_db)) -> list:
+    return list_schedules(db)
+
+
+@router.post(
+    "/schedules",
+    response_model=HuntScheduleRead,
+    status_code=201,
+    dependencies=[analyst],
+)
+def api_create_schedule(payload: HuntScheduleCreate, db: Session = Depends(get_db)):
+    return create_schedule(db, payload)
+
+
+@router.post("/schedules/tick", response_model=HuntTickResult, dependencies=[analyst])
+def api_tick_schedules(db: Session = Depends(get_db)) -> HuntTickResult:
+    """Run every due schedule once; call this from an external cron if the worker is off."""
+    return tick_schedules(db)
+
+
+@router.get("/schedules/{schedule_id}", response_model=HuntScheduleRead)
+def api_get_schedule(schedule_id: int, db: Session = Depends(get_db)):
+    return get_schedule(db, schedule_id)
+
+
+@router.patch(
+    "/schedules/{schedule_id}",
+    response_model=HuntScheduleRead,
+    dependencies=[analyst],
+)
+def api_update_schedule(
+    schedule_id: int, payload: HuntScheduleUpdate, db: Session = Depends(get_db)
+):
+    return update_schedule(db, schedule_id, payload)
+
+
+@router.delete("/schedules/{schedule_id}", status_code=204, dependencies=[analyst])
+def api_delete_schedule(schedule_id: int, db: Session = Depends(get_db)) -> Response:
+    delete_schedule(db, schedule_id)
+    return Response(status_code=204)
+
+
+@router.post(
+    "/schedules/{schedule_id}/run",
+    response_model=HuntRunRead,
+    status_code=201,
+    dependencies=[analyst],
+)
+def api_run_schedule(schedule_id: int, db: Session = Depends(get_db)) -> HuntRunRead:
+    """Run a schedule now; the response records completed or failed plus any error."""
+    return run_schedule(db, schedule_id)
+
+
+@router.get("/schedules/{schedule_id}/runs", response_model=list[HuntRunRead])
+def api_list_runs(schedule_id: int, db: Session = Depends(get_db)) -> list:
+    return list_runs(db, schedule_id)
+
+
+@router.get("/runs/{run_id}", response_model=HuntRunRead)
+def api_get_run(run_id: int, db: Session = Depends(get_db)) -> HuntRunRead:
+    return get_run(db, run_id)
 
 
 @router.get("/coverage", response_model=list[CoverageItem])
