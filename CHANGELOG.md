@@ -4,6 +4,9 @@ All notable changes to GolekThreat are documented here.
 
 ## Unreleased
 
+- PostgreSQL 19 in Docker Compose. The database volume is now mounted at
+  `/var/lib/postgresql`, where PostgreSQL 18+ keeps its data; existing
+  PostgreSQL 16 volumes need a dump and restore (see `docs/operations.md`).
 - Fixed: editing a playbook that already had hunt sessions failed on PostgreSQL (foreign key
   from `session_steps.playbook_step_id`); the column is dropped automatically at startup.
 - Login is rate limited (10 failures lock a username for 15 minutes) and user tokens expire
