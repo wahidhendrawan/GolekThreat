@@ -7,7 +7,7 @@ session management.
 
 - `frontend`: React/Vite application served by Nginx.
 - `api`: FastAPI application exposing REST endpoints.
-- `postgres`: PostgreSQL 16 database.
+- `postgres`: PostgreSQL 19 database.
 
 ## Request Flow
 
