@@ -48,6 +48,18 @@ export type CoverageItem = {
   playbook_count: number;
 };
 
+export type PlaybookImportResult = {
+  created: number;
+  updated: number;
+  skipped: number;
+  dry_run: boolean;
+  playbooks: {
+    slug: string;
+    title: string;
+    action: "created" | "updated" | "skipped";
+  }[];
+};
+
 export type MitreTechnique = {
   tactic: string;
   technique_id: string;

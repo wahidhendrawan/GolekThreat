@@ -31,7 +31,8 @@ The name combines **Golek** (Javanese/Indonesian for "search") with threat hunti
 | **📝 Evidence Tracking** | Record findings, artifacts, and analyst judgement per session step |
 | **🗺️ MITRE ATT&CK** | Generated catalog from official STIX data — map playbooks to techniques and track coverage |
 | **📊 ATT&CK Navigator Export** | Export coverage to MITRE ATT&CK Navigator JSON for visual gap analysis |
-| **📄 Report Generation** | Markdown reports for analyst handoff with findings and evidence |
+| **📥 YAML Interchange** | Export one playbook or the whole library as versioned YAML; import with validation, dry-run preview, and skip/update conflict handling |
+| **📄 Report Generation** | Markdown reports and standalone, print-ready HTML reports (save as PDF) for analyst handoff |
 | **🐳 Docker Ready** | Full stack: React + FastAPI + Nginx + PostgreSQL 19 — one `docker compose up` |
 
 ---
@@ -43,7 +44,8 @@ The name combines **Golek** (Javanese/Indonesian for "search") with threat hunti
 - Run hunt sessions as task-like work items with status, analyst, scope, progress, step notes, and evidence logs.
 - Add, edit, and delete evidence tied to hunt sessions.
 - Track ATT&CK coverage across the playbook library.
-- Generate Markdown reports for analyst handoff.
+- Export playbooks (one or the whole library) as YAML and import them with validation, a dry-run preview, and skip/update conflict handling.
+- Generate Markdown and standalone HTML reports (print-ready for PDF) for analyst handoff.
 - **Export ATT&CK Navigator JSON** for visual gap analysis and coverage review.
 - Run as a Docker Compose stack with React, FastAPI, Nginx, and PostgreSQL.
 
@@ -168,10 +170,13 @@ TOKEN=$(curl -s -X POST http://localhost:3000/api/auth/login -H 'Content-Type: a
 | POST | `/users` | admin | Create user (username, password, role) |
 | DELETE | `/users/{id}` | admin | Delete user and its tokens |
 | GET | `/playbooks` | viewer | List all playbooks |
+| GET | `/playbooks/export.yaml` | viewer | Export all playbooks as YAML |
 | POST | `/playbooks` | analyst | Create playbook |
 | GET | `/playbooks/{id}` | viewer | Get playbook + steps + queries |
 | PUT | `/playbooks/{id}` | analyst | Update playbook |
 | DELETE | `/playbooks/{id}` | admin | Delete playbook |
+| GET | `/playbooks/{id}/export.yaml` | viewer | Export one playbook as YAML |
+| POST | `/playbooks/import` | analyst | Import YAML playbooks (dry run, conflict modes) |
 | GET | `/sessions` | viewer | List hunt sessions |
 | POST | `/sessions` | analyst | Start hunt session from playbook |
 | GET | `/sessions/{id}` | viewer | Get session with steps and evidence |
@@ -183,6 +188,7 @@ TOKEN=$(curl -s -X POST http://localhost:3000/api/auth/login -H 'Content-Type: a
 | DELETE | `/evidence/{id}` | analyst | Delete evidence |
 | GET | `/coverage` | viewer | ATT&CK coverage stats |
 | GET | `/sessions/{id}/report.md` | viewer | Markdown report |
+| GET | `/sessions/{id}/report.html` | viewer | Standalone HTML report |
 
 ## Import rules from Detection-Rules
 
@@ -195,6 +201,50 @@ python scripts/sync_detection_rules.py --push http://localhost:3000/api --token 
 ```
 
 Slugs are `dr-<rule id>`, so re-running skips rules that already exist (`409`).
+
+## Playbook YAML Interchange
+
+Playbooks can be exported as a versioned YAML document and imported back, which makes
+it easy to keep a playbook library in Git, review hunts as code, or move playbooks
+between environments.
+
+```bash
+# Export the whole library or a single playbook
+curl -H "Authorization: Bearer $GOLEK_API_TOKEN" http://localhost:3000/api/playbooks/export.yaml -o playbooks.yaml
+curl -H "Authorization: Bearer $GOLEK_API_TOKEN" http://localhost:3000/api/playbooks/1/export.yaml -o my-playbook.yaml
+
+# Validate without writing (dry run)
+curl -X POST http://localhost:3000/api/playbooks/import \
+  -H "Authorization: Bearer $GOLEK_API_TOKEN" -H 'Content-Type: application/json' \
+  -d "$(jq -Rs '{yaml: ., dry_run: true}' my-playbook.yaml)"
+
+# Import, skipping playbooks whose slug already exists
+curl -X POST http://localhost:3000/api/playbooks/import \
+  -H "Authorization: Bearer $GOLEK_API_TOKEN" -H 'Content-Type: application/json' \
+  -d "$(jq -Rs '{yaml: ., on_conflict: "skip"}' playbooks.yaml)"
+```
+
+The exported format (`version: 1`) is an envelope with a `playbooks` list; each item has
+the same fields as `POST /playbooks`: slug, title, hypothesis, severity, ATT&CK mapping,
+data sources, expected evidence, false positives, response, steps and queries. Imports
+also accept a single playbook or a plain YAML list.
+
+- Slug is the identity. `on_conflict` is `fail` (default: HTTP 409 and nothing is written),
+  `skip`, or `update` (replaces the existing playbook and its steps/queries).
+- Every playbook is validated before the transaction runs; a duplicate slug, invalid
+  field, or conflicting batch leaves the database untouched.
+- `dry_run: true` returns the planned actions (`created`, `updated`, `skipped`) and writes
+  nothing.
+- Imports are limited to 100 playbooks and 1,000,000 characters per request. YAML is
+  loaded with the safe loader; custom tags and anchors/aliases are rejected.
+
+## Reports
+
+`GET /sessions/{id}/report.md` returns the Markdown report. `GET /sessions/{id}/report.html`
+returns a standalone HTML report (inline CSS, no scripts or external assets) that can be
+opened offline and printed or saved as PDF from the browser. Both are available to viewers
+and include the hypothesis, ATT&CK mapping, step outcomes, evidence, expected evidence,
+false-positive notes and recommended actions; the web UI downloads both.
 
 ## MITRE ATT&CK Catalog
 
@@ -228,9 +278,9 @@ Source: https://github.com/mitre-attack/attack-stix-data
 - ✅ Markdown report generation.
 - ✅ Shared API token authentication.
 - ✅ Per-user accounts and RBAC (viewer, analyst, admin).
-- ⬜ Playbook import/export as YAML.
+- ✅ Playbook import/export as YAML.
 - ⬜ Scheduled hunt automation with cron backend.
-- ⬜ Report export to HTML/PDF.
+- ✅ Report export to HTML (print-ready; save as PDF from the browser).
 - ⬜ Detection rule attachment and validation workflows.
 - ⬜ Integrations with SIEM/EDR query APIs.
 - ⬜ Multi-tenant/workspace support.

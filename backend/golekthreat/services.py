@@ -1,6 +1,8 @@
 from collections import Counter
+from typing import Literal
 
 from fastapi import HTTPException
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, joinedload
 
 from .models import (
@@ -9,15 +11,17 @@ from .models import (
     Playbook,
     PlaybookQuery,
     PlaybookStep,
-    SessionStep,
     SessionStatus,
+    SessionStep,
 )
 from .schemas import (
     EvidenceCreate,
     EvidenceUpdate,
     HuntSessionCreate,
     HuntSessionUpdate,
+    ImportedPlaybook,
     PlaybookCreate,
+    PlaybookImportResult,
     PlaybookUpdate,
     SessionStepUpdate,
 )
@@ -48,29 +52,10 @@ def create_playbook(db: Session, payload: PlaybookCreate) -> Playbook:
     if db.query(Playbook).filter(Playbook.slug == payload.slug).first():
         raise HTTPException(status_code=409, detail="Playbook slug already exists")
 
-    playbook = Playbook(**payload.model_dump(exclude={"steps", "queries"}))
+    playbook = Playbook()
+    _apply_playbook_fields(playbook, payload)
+    _append_steps_and_queries(playbook, payload)
     db.add(playbook)
-    db.flush()
-
-    for index, step in enumerate(payload.steps, start=1):
-        db.add(
-            PlaybookStep(
-                playbook_id=playbook.id,
-                position=index,
-                title=step.title,
-                instruction=step.instruction,
-            )
-        )
-
-    for query in payload.queries:
-        db.add(
-            PlaybookQuery(
-                playbook_id=playbook.id,
-                platform=query.platform,
-                query=query.query,
-            )
-        )
-
     db.commit()
     db.refresh(playbook)
     return get_playbook(db, playbook.id)
@@ -84,13 +69,21 @@ def update_playbook(db: Session, playbook_id: int, payload: PlaybookUpdate) -> P
     if duplicate:
         raise HTTPException(status_code=409, detail="Playbook slug already exists")
 
-    for key, value in payload.model_dump(exclude={"steps", "queries"}).items():
-        setattr(playbook, key, value)
-
+    _apply_playbook_fields(playbook, payload)
     playbook.steps.clear()
     playbook.queries.clear()
     db.flush()
+    _append_steps_and_queries(playbook, payload)
+    db.commit()
+    return get_playbook(db, playbook.id)
 
+
+def _apply_playbook_fields(playbook: Playbook, payload: PlaybookCreate) -> None:
+    for key, value in payload.model_dump(exclude={"steps", "queries"}).items():
+        setattr(playbook, key, value)
+
+
+def _append_steps_and_queries(playbook: Playbook, payload: PlaybookCreate) -> None:
     for index, step in enumerate(payload.steps, start=1):
         playbook.steps.append(
             PlaybookStep(
@@ -108,8 +101,83 @@ def update_playbook(db: Session, playbook_id: int, payload: PlaybookUpdate) -> P
             )
         )
 
-    db.commit()
-    return get_playbook(db, playbook.id)
+
+def import_playbooks(
+    db: Session,
+    payloads: list[PlaybookCreate],
+    on_conflict: Literal["fail", "skip", "update"] = "fail",
+    dry_run: bool = False,
+) -> PlaybookImportResult:
+    """Create or update a batch of validated playbooks in one transaction.
+
+    Slugs are the identity: existing slugs are a conflict unless ``on_conflict`` says
+    to skip or update them. Nothing is written when a conflict is reported or when
+    ``dry_run`` is set.
+    """
+    slugs = [payload.slug for payload in payloads]
+    duplicates = sorted({slug for slug in slugs if slugs.count(slug) > 1})
+    if duplicates:
+        raise HTTPException(
+            status_code=422,
+            detail=f"Duplicate playbook slug in import: {', '.join(duplicates)}",
+        )
+
+    existing = {
+        playbook.slug: playbook
+        for playbook in db.query(Playbook).filter(Playbook.slug.in_(slugs)).all()
+    }
+    actions: list[tuple[str, str, Literal["created", "updated", "skipped"]]] = []
+    for payload in payloads:
+        if payload.slug not in existing:
+            actions.append((payload.slug, payload.title, "created"))
+        elif on_conflict == "skip":
+            actions.append((payload.slug, payload.title, "skipped"))
+        elif on_conflict == "update":
+            actions.append((payload.slug, payload.title, "updated"))
+        else:
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"Playbook slug already exists: {payload.slug}. "
+                    "Use on_conflict=skip or on_conflict=update to import anyway."
+                ),
+            )
+
+    if not dry_run:
+        try:
+            for payload, (_, _, action) in zip(payloads, actions, strict=True):
+                if action == "skipped":
+                    continue
+                if action == "updated":
+                    playbook = existing[payload.slug]
+                    _apply_playbook_fields(playbook, payload)
+                    playbook.steps.clear()
+                    playbook.queries.clear()
+                    db.flush()
+                    _append_steps_and_queries(playbook, payload)
+                else:
+                    playbook = Playbook()
+                    _apply_playbook_fields(playbook, payload)
+                    _append_steps_and_queries(playbook, payload)
+                    db.add(playbook)
+            db.commit()
+        except IntegrityError:
+            db.rollback()
+            raise HTTPException(
+                status_code=409,
+                detail="Import conflicted with existing playbooks; nothing was saved.",
+            ) from None
+
+    return PlaybookImportResult(
+        created=sum(1 for _, _, action in actions if action == "created"),
+        updated=sum(1 for _, _, action in actions if action == "updated"),
+        skipped=sum(1 for _, _, action in actions if action == "skipped"),
+        dry_run=dry_run,
+        playbooks=[
+            ImportedPlaybook(slug=slug, title=title, action=action)
+            for slug, title, action in actions
+        ],
+    )
 
 
 def delete_playbook(db: Session, playbook_id: int) -> None:
@@ -117,7 +185,9 @@ def delete_playbook(db: Session, playbook_id: int) -> None:
     if db.query(HuntSession).filter(HuntSession.playbook_id == playbook_id).first():
         raise HTTPException(
             status_code=409,
-            detail="Playbook has hunt sessions. Delete those sessions before deleting the playbook.",
+            detail=(
+                "Playbook has hunt sessions. Delete those sessions before deleting the playbook."
+            ),
         )
     db.delete(playbook)
     db.commit()

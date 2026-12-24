@@ -4,6 +4,12 @@ All notable changes to GolekThreat are documented here.
 
 ## Unreleased
 
+- Added YAML playbook interchange: `GET /playbooks/export.yaml`,
+  `GET /playbooks/{id}/export.yaml`, and `POST /playbooks/import` with batch
+  validation, `dry_run` preview and `fail`/`skip`/`update` conflict modes. The web
+  UI can import a YAML file and export one playbook or the whole library.
+- Added `GET /sessions/{id}/report.html`, a standalone print-ready HTML report next
+  to the Markdown report, and download buttons for both in the web UI.
 - PostgreSQL 19 in Docker Compose. The database volume is now mounted at
   `/var/lib/postgresql`, where PostgreSQL 18+ keeps its data; existing
   PostgreSQL 16 volumes need a dump and restore (see `docs/operations.md`).

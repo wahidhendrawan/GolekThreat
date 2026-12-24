@@ -1,4 +1,4 @@
-import type { CoverageItem, HuntSession, Playbook } from "./types";
+import type { CoverageItem, HuntSession, Playbook, PlaybookImportResult } from "./types";
 
 const API_URL = (import.meta.env.VITE_API_URL ?? "/api").replace(/\/$/, "");
 
@@ -57,7 +57,14 @@ async function send(path: string, init?: RequestInit): Promise<Response> {
     throw new Error("Your role does not allow this action");
   }
   if (!response.ok) {
-    throw new Error(`API request failed: ${response.status}`);
+    let detail = "";
+    try {
+      const body = (await response.clone().json()) as { detail?: unknown };
+      if (typeof body.detail === "string") detail = `: ${body.detail}`;
+    } catch {
+      // Not a JSON error body; keep the status-only message.
+    }
+    throw new Error(`API request failed: ${response.status}${detail}`);
   }
   return response;
 }
@@ -92,6 +99,13 @@ export const api = {
   deletePlaybook: (playbookId: number) =>
     requestEmpty(`/playbooks/${playbookId}`, {
       method: "DELETE",
+    }),
+  exportPlaybooks: async () => (await send("/playbooks/export.yaml")).text(),
+  exportPlaybook: async (playbookId: number) => (await send(`/playbooks/${playbookId}/export.yaml`)).text(),
+  importPlaybooks: (yaml: string, onConflict: "fail" | "skip" | "update" = "fail") =>
+    request<PlaybookImportResult>("/playbooks/import", {
+      method: "POST",
+      body: JSON.stringify({ yaml, on_conflict: onConflict }),
     }),
   startSession: (playbookId: number, analyst: string, scope: string) =>
     request<HuntSession>("/sessions", {
@@ -134,4 +148,5 @@ export const api = {
       method: "DELETE",
     }),
   report: async (sessionId: number) => (await send(`/sessions/${sessionId}/report.md`)).text(),
+  reportHtml: async (sessionId: number) => (await send(`/sessions/${sessionId}/report.html`)).text(),
 };

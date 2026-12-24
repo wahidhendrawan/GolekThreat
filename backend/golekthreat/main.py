@@ -22,6 +22,7 @@ from .auth import (
 from .config import settings
 from .db import Base, SessionLocal, engine, get_db
 from .models import Role, User
+from .reports import render_html_report
 from .schemas import (
     CoverageItem,
     EvidenceCreate,
@@ -34,6 +35,8 @@ from .schemas import (
     LoginResponse,
     MeRead,
     PlaybookCreate,
+    PlaybookImportRequest,
+    PlaybookImportResult,
     PlaybookRead,
     PlaybookUpdate,
     SessionStepRead,
@@ -51,6 +54,7 @@ from .services import (
     delete_session,
     get_playbook,
     get_session,
+    import_playbooks,
     list_playbooks,
     list_sessions,
     render_markdown_report,
@@ -60,6 +64,7 @@ from .services import (
     update_session,
     update_session_step,
 )
+from .yaml_io import YAML_MEDIA_TYPE, export_filename, parse_playbooks_yaml, render_playbooks_yaml
 
 
 def drop_legacy_columns(bind=engine) -> None:
@@ -184,6 +189,25 @@ def api_list_playbooks(db: Session = Depends(get_db)) -> list:
     return list_playbooks(db)
 
 
+@router.get("/playbooks/export.yaml")
+def api_export_playbooks(db: Session = Depends(get_db)) -> Response:
+    return Response(
+        render_playbooks_yaml(list_playbooks(db)),
+        media_type=YAML_MEDIA_TYPE,
+        headers={"Content-Disposition": 'attachment; filename="golekthreat-playbooks.yaml"'},
+    )
+
+
+@router.post(
+    "/playbooks/import",
+    response_model=PlaybookImportResult,
+    dependencies=[analyst],
+)
+def api_import_playbooks(payload: PlaybookImportRequest, db: Session = Depends(get_db)):
+    playbooks = parse_playbooks_yaml(payload.yaml)
+    return import_playbooks(db, playbooks, on_conflict=payload.on_conflict, dry_run=payload.dry_run)
+
+
 @router.post("/playbooks", response_model=PlaybookRead, status_code=201, dependencies=[analyst])
 def api_create_playbook(payload: PlaybookCreate, db: Session = Depends(get_db)):
     return create_playbook(db, payload)
@@ -203,6 +227,16 @@ def api_delete_playbook(playbook_id: int, db: Session = Depends(get_db)) -> Resp
 @router.get("/playbooks/{playbook_id}", response_model=PlaybookRead)
 def api_get_playbook(playbook_id: int, db: Session = Depends(get_db)):
     return get_playbook(db, playbook_id)
+
+
+@router.get("/playbooks/{playbook_id}/export.yaml")
+def api_export_playbook(playbook_id: int, db: Session = Depends(get_db)) -> Response:
+    playbook = get_playbook(db, playbook_id)
+    return Response(
+        render_playbooks_yaml([playbook]),
+        media_type=YAML_MEDIA_TYPE,
+        headers={"Content-Disposition": f'attachment; filename="{export_filename(playbook.slug)}"'},
+    )
 
 
 @router.post("/sessions", response_model=HuntSessionRead, status_code=201, dependencies=[analyst])
@@ -268,6 +302,18 @@ def api_coverage(db: Session = Depends(get_db)) -> list[dict[str, str | int]]:
 def api_report(session_id: int, db: Session = Depends(get_db)) -> Response:
     session = get_session(db, session_id)
     return Response(render_markdown_report(session), media_type="text/markdown")
+
+
+@router.get("/sessions/{session_id}/report.html")
+def api_report_html(session_id: int, db: Session = Depends(get_db)) -> Response:
+    session = get_session(db, session_id)
+    return Response(
+        render_html_report(session),
+        media_type="text/html",
+        headers={
+            "Content-Disposition": f'attachment; filename="golekthreat-session-{session.id}.html"'
+        },
+    )
 
 
 app.include_router(router)
