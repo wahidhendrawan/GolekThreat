@@ -244,7 +244,8 @@ def test_mapping_builds_one_evidence_item_per_finding() -> None:
     assert "public_members=allUsers" in first.note
     assert CONTENT_1_HASH in first.note
     assert "benchmark" in first.note  # finding attributes are kept
-    assert "cloud.google.com" in first.note  # references are kept
+    assert "references:" in first.note
+    assert "https://cloud.google.com/storage/docs/access-control" in first.note
     # The payload satisfies the regular evidence API constraints.
     assert EvidenceCreate(**first.model_dump()).title == first.title
     assert len(first.note) <= 20_000
