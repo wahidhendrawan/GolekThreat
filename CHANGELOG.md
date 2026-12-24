@@ -4,6 +4,32 @@ All notable changes to GolekThreat are documented here.
 
 ## Unreleased
 
+- Added scheduled hunts: `POST /schedules`, `GET/PATCH/DELETE /schedules/{id}`,
+  `POST /schedules/{id}/run`, `GET /schedules/{id}/runs`, `GET /runs/{id}` and
+  `POST /schedules/tick`. Schedules use a dependency-free five-field cron parser
+  (UTC or fixed offsets such as `+07:00`), track `next_run_at`/`last_run_at`,
+  and create a hunt session plus a `hunt_runs` history record per run. An
+  opt-in in-process worker (`GOLEK_SCHEDULER_ENABLED`) and an external
+  `/schedules/tick` entry point share the same bounded tick.
+- Added the first SIEM query adapter: playbook queries on the `Elastic`,
+  `Elasticsearch` or `ES` platform run against an allowlisted Elasticsearch
+  endpoint (`GOLEK_ELASTIC_URL` + exact `GOLEK_ELASTIC_ALLOWED_HOSTS`). The
+  adapter refuses redirects and env proxies, validates index patterns, sends
+  queries in a POST body and enforces timeout, query length/count, result-size
+  and response-size limits; matching documents become evidence. Matching
+  results are written only when every query succeeds, and identical documents
+  matched by multiple queries are stored once.
+- Added `POST /sessions/{id}/evidence/import` for `security-findings` v0.1
+  bundles (PagerWesi, KalaScan). Bundles are validated against the shared
+  contract (closed records, enums, patterns, timestamps, referential integrity
+  and summary counters) and mapped to one evidence item per finding with
+  artifact `security-findings:<finding id>`; `dry_run` previews, re-imports
+  skip existing findings, and invalid bundles write nothing.
+- Added `GET /integrations/elasticsearch` (endpoint, allowlist and limits for
+  viewers; never the API key) and documented scheduling/integrations in
+  `docs/integrations.md`, `docs/architecture.md` and `docs/operations.md`.
+- Compose now passes the optional scheduler and Elasticsearch variables through
+  to the API container; the API key and URL are never exposed by the API.
 - Added YAML playbook interchange: `GET /playbooks/export.yaml`,
   `GET /playbooks/{id}/export.yaml`, and `POST /playbooks/import` with batch
   validation, `dry_run` preview and `fail`/`skip`/`update` conflict modes. The web

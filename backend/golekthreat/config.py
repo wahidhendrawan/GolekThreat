@@ -9,10 +9,32 @@ class Settings(BaseSettings):
     golek_admin_username: str = Field(default="admin", min_length=3, max_length=80)
     golek_admin_password: str | None = Field(default=None, min_length=12)
 
+    # Scheduled hunts. The in-process scheduler is opt-in; external cron can call
+    # POST /schedules/tick instead. The Elasticsearch connection is optional and is
+    # only used for queries whose platform is Elastic/Elasticsearch.
+    golek_scheduler_enabled: bool = False
+    golek_scheduler_interval_seconds: int = Field(default=60, ge=5, le=3600)
+    golek_elastic_url: str | None = None
+    golek_elastic_allowed_hosts: str = ""
+    golek_elastic_api_key: str | None = None
+    golek_elastic_index: str = "*"
+    golek_elastic_timestamp_field: str = "@timestamp"
+    golek_elastic_timeout_seconds: float = Field(default=10.0, ge=0.1, le=30.0)
+    golek_elastic_max_results: int = Field(default=100, ge=1, le=1000)
+    golek_elastic_max_response_bytes: int = Field(default=5_000_000, ge=1024, le=20_000_000)
+    golek_elastic_max_queries_per_run: int = Field(default=10, ge=1, le=50)
+    golek_elastic_max_query_chars: int = Field(default=10_000, ge=1, le=50_000)
+
     @field_validator("golek_admin_password", mode="before")
     @classmethod
     def _empty_password_means_unset(cls, value: object) -> object:
         # Compose passes the variable through even when .env leaves it blank.
+        return None if isinstance(value, str) and not value.strip() else value
+
+    @field_validator("golek_elastic_url", "golek_elastic_api_key", mode="before")
+    @classmethod
+    def _empty_optional_means_unset(cls, value: object) -> object:
+        # Compose passes empty variables through when .env leaves them blank.
         return None if isinstance(value, str) and not value.strip() else value
 
     database_url: str = "sqlite:///./golekthreat.db"
@@ -23,6 +45,12 @@ class Settings(BaseSettings):
     @property
     def cors_origin_list(self) -> list[str]:
         return [origin.strip() for origin in self.cors_origins.split(",") if origin.strip()]
+
+    @property
+    def elastic_allowed_host_list(self) -> list[str]:
+        return [
+            host.strip() for host in self.golek_elastic_allowed_hosts.split(",") if host.strip()
+        ]
 
 
 settings = Settings()

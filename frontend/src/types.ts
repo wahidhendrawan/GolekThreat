@@ -60,6 +60,93 @@ export type PlaybookImportResult = {
   }[];
 };
 
+export type HuntSchedule = {
+  id: number;
+  playbook_id: number;
+  name: string;
+  cron: string;
+  timezone: string;
+  analyst: string;
+  scope: string;
+  index_pattern: string | null;
+  lookback_hours: number;
+  max_results: number;
+  enabled: boolean;
+  next_run_at: string | null;
+  last_run_at: string | null;
+  created_at: string;
+  playbook: Playbook;
+};
+
+export type HuntRun = {
+  id: number;
+  schedule_id: number;
+  session_id: number | null;
+  trigger: "manual" | "scheduled";
+  status: "running" | "completed" | "failed";
+  started_at: string;
+  finished_at: string | null;
+  queries_executed: number;
+  matched_total: number;
+  evidence_created: number;
+  message: string;
+  error: string;
+};
+
+export type HuntTickResult = {
+  now: string;
+  busy: boolean;
+  ran: number;
+  runs: HuntRun[];
+};
+
+export type ElasticIntegration = {
+  configured: boolean;
+  endpoint: string | null;
+  allowed_hosts: string[];
+  default_index: string;
+  timestamp_field: string;
+  timeout_seconds: number;
+  max_results: number;
+  max_queries_per_run: number;
+  max_query_chars: number;
+  max_response_bytes: number;
+  scheduler_enabled: boolean;
+  scheduler_interval_seconds: number;
+  error: string | null;
+};
+
+export type FindingsImportResult = {
+  session_id: number;
+  source_tool: string;
+  bundle_generated_at: string;
+  findings_total: number;
+  evidence_total: number;
+  created: number;
+  skipped: number;
+  dry_run: boolean;
+  items: {
+    finding_id: string;
+    title: string;
+    severity: string;
+    artifact_ref: string;
+    action: "created" | "skipped";
+  }[];
+};
+
+export type SchedulePayload = {
+  playbook_id: number;
+  name: string;
+  cron: string;
+  timezone: string;
+  analyst: string;
+  scope: string;
+  index_pattern: string | null;
+  lookback_hours: number;
+  max_results: number;
+  enabled: boolean;
+};
+
 export type MitreTechnique = {
   tactic: string;
   technique_id: string;

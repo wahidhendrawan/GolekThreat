@@ -88,6 +88,109 @@ curl -fsS -H "Authorization: Bearer $TOKEN" \
 The HTML report has no scripts or external assets, so it opens offline and can be
 printed or saved as PDF from a browser. The web UI has the same download buttons.
 
+## Scheduled Hunts and Elasticsearch
+
+Set the optional variables in `.env`, then recreate the API container so they
+are picked up (`docker compose up -d --build api`):
+
+```dotenv
+# Built-in worker (Compose default: enabled, 60s)
+GOLEK_SCHEDULER_ENABLED=true
+GOLEK_SCHEDULER_INTERVAL_SECONDS=60
+
+# Optional Elasticsearch adapter; leave GOLEK_ELASTIC_URL empty to disable it
+GOLEK_ELASTIC_URL=https://es.example.internal:9200
+GOLEK_ELASTIC_ALLOWED_HOSTS=es.example.internal:9200
+GOLEK_ELASTIC_API_KEY=<elasticsearch-api-key>
+GOLEK_ELASTIC_INDEX=logs-*
+GOLEK_ELASTIC_TIMEOUT_SECONDS=10
+GOLEK_ELASTIC_MAX_RESULTS=100
+```
+
+The endpoint is only ever read from configuration. `GOLEK_ELASTIC_ALLOWED_HOSTS`
+must list the exact `host:port` (or a bare `host` for the scheme's default port);
+anything else is refused before a request is made. The API key is sent as
+`Authorization: ApiKey …` and is never returned by the API or written to logs.
+Redirects and environment proxies are refused.
+
+Check the effective settings without exposing the key:
+
+```bash
+curl -fsS -H "Authorization: Bearer $GOLEK_API_TOKEN" \
+  http://localhost:3000/api/integrations/elasticsearch
+```
+
+Create a schedule for a playbook (the seeded `gt-lat-001-admin-share` playbook
+has an `Elastic` query) and run it:
+
+```bash
+TOKEN="$GOLEK_API_TOKEN"
+
+curl -fsS -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  http://localhost:3000/api/schedules \
+  -d '{"playbook_id":3,"name":"Hourly admin share hunt","cron":"0 * * * *",
+       "timezone":"UTC","analyst":"Scheduled Analyst","scope":"Windows servers",
+       "index_pattern":"logs-*","lookback_hours":24,"max_results":50}'
+
+# Run now (manual trigger) and inspect the outcome
+curl -fsS -X POST -H "Authorization: Bearer $TOKEN" \
+  http://localhost:3000/api/schedules/1/run
+curl -fsS -H "Authorization: Bearer $TOKEN" http://localhost:3000/api/schedules/1/runs
+```
+
+`POST /schedules/{id}/run` returns `201` even when the run itself ends
+`status: "failed"`; read `error` and `message` on the run. A failed run leaves
+the session `running` with no evidence, and a run with no Elastic queries
+completes but leaves the session `running` for manual execution.
+
+### External cron instead of the in-process worker
+
+For multiple API replicas or if you prefer cron to own the timing:
+
+```dotenv
+GOLEK_SCHEDULER_ENABLED=false
+```
+
+Then call the tick endpoint at least as often as the shortest schedule interval:
+
+```cron
+* * * * * curl -fsS -X POST -H "Authorization: Bearer $TOKEN" http://localhost:3000/api/schedules/tick >/dev/null
+```
+
+The response looks like `{"now": "...", "busy": false, "ran": 1, "runs": [...]}`.
+`busy: true` means another tick is still running. A tick starts at most 20 due
+schedules and advances `next_run_at` before executing, so a slow run is not
+started twice and missed slots are not replayed in a burst.
+
+### Troubleshooting a run
+
+| Run `error` | Likely cause |
+| --- | --- |
+| `Elasticsearch is not configured...` | `GOLEK_ELASTIC_URL` is empty in the API container |
+| `GOLEK_ELASTIC_URL host ... is not in GOLEK_ELASTIC_ALLOWED_HOSTS` | URL and allowlist do not match exactly (port too) |
+| `Elasticsearch returned HTTP 401/403` | missing/invalid `GOLEK_ELASTIC_API_KEY` |
+| `Elasticsearch returned HTTP 404` | index/pattern is wrong (missing indices are ignored) |
+| `Elasticsearch request timed out after ...` | raise `GOLEK_ELASTIC_TIMEOUT_SECONDS` or narrow the query/lookback |
+| `Playbook has N Elasticsearch queries; the limit is ...` | reduce queries or raise `GOLEK_ELASTIC_MAX_QUERIES_PER_RUN` |
+| `Elasticsearch response exceeded the ...-byte limit` | page/size is too large; lower `max_results` or raise `GOLEK_ELASTIC_MAX_RESPONSE_BYTES` |
+
+The API logs the scheduler's summary (`Scheduled hunts: N run(s) started`) and
+unexpected failures. Run records, including `error`, are available through the
+API and are preserved when the schedule exists.
+
+### Importing `security-findings` bundles
+
+```bash
+curl -fsS -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  http://localhost:3000/api/sessions/1/evidence/import \
+  -d "$(jq -c '{bundle: ., dry_run: true}' bundle-pagerwesi.json)"
+```
+
+Imported findings become evidence on the session, with artifact references
+`security-findings:<finding id>`; re-importing the same bundle skips them.
+Invalid bundles return `422` and write nothing. See
+[integrations.md](integrations.md) for the validation rules, mapping and limits.
+
 ## Reset Local Data
 
 This removes all local PostgreSQL data for the Compose project.
@@ -103,5 +206,11 @@ docker compose up --build
 - Put the app behind TLS.
 - Use managed PostgreSQL or persistent encrypted volumes.
 - Rotate `GOLEK_API_TOKEN` and the database password.
+- Use a dedicated, read-only Elasticsearch API key and keep
+  `GOLEK_ELASTIC_ALLOWED_HOSTS` to the exact cluster host:port. Do not put
+  credentials in `GOLEK_ELASTIC_URL`; they are rejected.
+- Run one API replica with the in-process scheduler, or disable it and use one
+  external cron calling `/schedules/tick`. For multiple replicas, add
+  cross-process locking or a dedicated worker.
 - Configure backups and recovery testing.
 - Add audit logging for playbook/session/evidence changes.

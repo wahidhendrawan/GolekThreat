@@ -1,4 +1,15 @@
-import type { CoverageItem, HuntSession, Playbook, PlaybookImportResult } from "./types";
+import type {
+  CoverageItem,
+  ElasticIntegration,
+  FindingsImportResult,
+  HuntRun,
+  HuntSchedule,
+  HuntSession,
+  HuntTickResult,
+  Playbook,
+  PlaybookImportResult,
+  SchedulePayload,
+} from "./types";
 
 const API_URL = (import.meta.env.VITE_API_URL ?? "/api").replace(/\/$/, "");
 
@@ -147,6 +158,36 @@ export const api = {
     requestEmpty(`/evidence/${evidenceId}`, {
       method: "DELETE",
     }),
+  importFindings: (sessionId: number, bundle: Record<string, unknown>, dryRun = false) =>
+    request<FindingsImportResult>(`/sessions/${sessionId}/evidence/import`, {
+      method: "POST",
+      body: JSON.stringify({ bundle, dry_run: dryRun }),
+    }),
+  schedules: () => request<HuntSchedule[]>("/schedules"),
+  runs: (scheduleId: number) => request<HuntRun[]>(`/schedules/${scheduleId}/runs`),
+  createSchedule: (payload: SchedulePayload) =>
+    request<HuntSchedule>("/schedules", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  updateSchedule: (scheduleId: number, payload: SchedulePayload) =>
+    request<HuntSchedule>(`/schedules/${scheduleId}`, {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    }),
+  deleteSchedule: (scheduleId: number) =>
+    requestEmpty(`/schedules/${scheduleId}`, {
+      method: "DELETE",
+    }),
+  runSchedule: (scheduleId: number) =>
+    request<HuntRun>(`/schedules/${scheduleId}/run`, {
+      method: "POST",
+    }),
+  tickSchedules: () =>
+    request<HuntTickResult>("/schedules/tick", {
+      method: "POST",
+    }),
+  elasticStatus: () => request<ElasticIntegration>("/integrations/elasticsearch"),
   report: async (sessionId: number) => (await send(`/sessions/${sessionId}/report.md`)).text(),
   reportHtml: async (sessionId: number) => (await send(`/sessions/${sessionId}/report.html`)).text(),
 };
