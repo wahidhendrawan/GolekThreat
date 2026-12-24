@@ -52,7 +52,7 @@ data and checked into the repo so builds do not need network access.
 
 ## Current Boundaries
 
-- One shared API token; no per-user accounts or RBAC yet.
-- No background workers.
+- No background workers or scheduled hunts yet.
 - No migrations framework yet; SQLAlchemy creates tables at startup for the MVP.
-- Reports are generated as Markdown over HTTP.
+- Reports are generated as Markdown and standalone HTML over HTTP; playbooks can be
+  exchanged as YAML through `/playbooks/export.yaml` and `/playbooks/import`.

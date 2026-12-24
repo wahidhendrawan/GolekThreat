@@ -49,6 +49,45 @@ curl -H "Authorization: Bearer $GOLEK_API_TOKEN" http://localhost:3000/api/playb
 docker compose exec postgres psql -U golek -d golekthreat
 ```
 
+## Backup Playbooks and Reports
+
+Playbooks are portable as YAML. Export the whole library before upgrades or
+experiments, and import it into another instance when needed:
+
+```bash
+TOKEN="$GOLEK_API_TOKEN"
+
+# Back up every playbook
+curl -fsS -H "Authorization: Bearer $TOKEN" \
+  http://localhost:3000/api/playbooks/export.yaml -o golekthreat-playbooks.yaml
+
+# Check an edited file without writing anything
+curl -fsS -X POST http://localhost:3000/api/playbooks/import \
+  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d "$(jq -Rs '{yaml: ., dry_run: true}' golekthreat-playbooks.yaml)"
+
+# Restore: skip playbooks that already exist, or use "update" to overwrite them
+curl -fsS -X POST http://localhost:3000/api/playbooks/import \
+  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d "$(jq -Rs '{yaml: ., on_conflict: "skip"}' golekthreat-playbooks.yaml)"
+```
+
+`on_conflict` defaults to `fail`, which returns `409` and writes nothing when any
+slug already exists. Imports are validated as one batch, so a bad entry never leaves
+a half-imported library.
+
+Session reports are available as Markdown and as a standalone HTML file:
+
+```bash
+curl -fsS -H "Authorization: Bearer $TOKEN" \
+  http://localhost:3000/api/sessions/1/report.md -o hunt-1.md
+curl -fsS -H "Authorization: Bearer $TOKEN" \
+  http://localhost:3000/api/sessions/1/report.html -o hunt-1.html
+```
+
+The HTML report has no scripts or external assets, so it opens offline and can be
+printed or saved as PDF from a browser. The web UI has the same download buttons.
+
 ## Reset Local Data
 
 This removes all local PostgreSQL data for the Compose project.

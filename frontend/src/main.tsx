@@ -4,6 +4,8 @@ import {
   ClipboardList,
   Crosshair,
   Database,
+  Download,
+  FileCode,
   FileText,
   Loader2,
   Pencil,
@@ -12,12 +14,13 @@ import {
   Search,
   ShieldCheck,
   Trash2,
+  Upload,
 } from "lucide-react";
-import { StrictMode, type FormEvent, useEffect, useMemo, useState } from "react";
+import { StrictMode, type ChangeEvent, type FormEvent, useEffect, useMemo, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { api, clearSession, login, logout, storedSession, UNAUTHORIZED_EVENT, type PlaybookPayload, type Session } from "./api";
 import "./styles.css";
-import type { CoverageItem, HuntSession, MitreTechnique, Playbook } from "./types";
+import type { CoverageItem, HuntSession, MitreTechnique, Playbook, PlaybookImportResult } from "./types";
 
 type StepStatus = HuntSession["steps"][number]["status"];
 type SessionStatus = HuntSession["status"];
@@ -157,12 +160,12 @@ function App() {
   );
   const selectedMitreTechnique = mitreCatalog.find((item) => item.technique_id === playbookForm.technique_id);
 
-  const run = async (key: string, task: () => Promise<void>, success: string) => {
+  const run = async (key: string, task: () => Promise<string | void>, success: string) => {
     setBusy(key);
     setNotice("");
     try {
-      await task();
-      setNotice(success);
+      const result = await task();
+      setNotice(typeof result === "string" ? result : success);
       setError("");
     } catch (err) {
       setError(err instanceof Error ? err.message : "Request failed");
@@ -214,18 +217,75 @@ function App() {
     }));
   };
 
-  // The report needs the Authorization header, so fetch it and save it instead of linking to it.
+  const saveBlob = (content: string, type: string, filename: string) => {
+    const link = document.createElement("a");
+    link.href = URL.createObjectURL(new Blob([content], { type }));
+    link.download = filename;
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(link.href), 0);
+  };
+
+  const yamlFilename = (slug: string) => {
+    const safe = slug.replace(/[^A-Za-z0-9_-]+/g, "-").replace(/^-+|-+$/g, "") || "playbook";
+    return `${safe}.yaml`;
+  };
+
+  // Reports and exports need the Authorization header, so fetch them and save instead of linking.
   const downloadReport = async (sessionId: number) => {
     await run(
       "report",
-      async () => {
-        const link = document.createElement("a");
-        link.href = URL.createObjectURL(new Blob([await api.report(sessionId)], { type: "text/markdown" }));
-        link.download = `golekthreat-session-${sessionId}.md`;
-        link.click();
-        setTimeout(() => URL.revokeObjectURL(link.href), 0);
-      },
+      async () => saveBlob(await api.report(sessionId), "text/markdown", `golekthreat-session-${sessionId}.md`),
       "Report downloaded.",
+    );
+  };
+
+  const downloadHtmlReport = async (sessionId: number) => {
+    await run(
+      "report-html",
+      async () => saveBlob(await api.reportHtml(sessionId), "text/html", `golekthreat-session-${sessionId}.html`),
+      "HTML report downloaded.",
+    );
+  };
+
+  const downloadPlaybookYaml = async (playbookId: number) => {
+    const slug = selectedPlaybook?.id === playbookId ? selectedPlaybook.slug : `playbook-${playbookId}`;
+    await run(
+      "playbook-export",
+      async () => saveBlob(await api.exportPlaybook(playbookId), "application/yaml", yamlFilename(slug)),
+      "Playbook exported.",
+    );
+  };
+
+  const downloadPlaybooksYaml = async () => {
+    await run(
+      "playbooks-export-all",
+      async () => saveBlob(await api.exportPlaybooks(), "application/yaml", "golekthreat-playbooks.yaml"),
+      "Playbook library exported.",
+    );
+  };
+
+  const importPlaybooksFile = async (event: ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0];
+    event.target.value = "";
+    if (!file) return;
+    await run(
+      "playbook-import",
+      async () => {
+        const yaml = await file.text();
+        let result: PlaybookImportResult;
+        try {
+          result = await api.importPlaybooks(yaml, "fail");
+        } catch (err) {
+          const message = err instanceof Error ? err.message : "";
+          if (!message.includes("409") || !confirm("Some playbook slugs already exist. Update the existing playbooks?")) {
+            throw err;
+          }
+          result = await api.importPlaybooks(yaml, "update");
+        }
+        await load();
+        return `Imported ${result.created} playbook(s), updated ${result.updated}, skipped ${result.skipped}.`;
+      },
+      "Playbooks imported.",
     );
   };
 
@@ -375,10 +435,37 @@ function App() {
               <p className="eyebrow">Playbook Management</p>
               <h2>Library</h2>
             </div>
-            <button className="button secondary inline" onClick={() => setPlaybookForm(emptyPlaybook)}>
-              <Pencil size={16} />
-              New
-            </button>
+            <div className="action-row">
+              <button
+                type="button"
+                className="button secondary inline"
+                onClick={() => document.getElementById("playbook-import")?.click()}
+                disabled={busy === "playbook-import"}
+              >
+                {busy === "playbook-import" ? <Loader2 size={16} className="spin" /> : <Upload size={16} />}
+                Import YAML
+              </button>
+              <input
+                id="playbook-import"
+                type="file"
+                accept=".yaml,.yml,text/yaml,application/yaml"
+                style={{ display: "none" }}
+                onChange={(event) => void importPlaybooksFile(event)}
+              />
+              <button
+                type="button"
+                className="button secondary inline"
+                onClick={() => void downloadPlaybooksYaml()}
+                disabled={!playbooks.length || busy === "playbooks-export-all"}
+              >
+                {busy === "playbooks-export-all" ? <Loader2 size={16} className="spin" /> : <Download size={16} />}
+                Export all
+              </button>
+              <button className="button secondary inline" onClick={() => setPlaybookForm(emptyPlaybook)}>
+                <Pencil size={16} />
+                New
+              </button>
+            </div>
           </div>
 
           <div className="selector-list">
@@ -445,6 +532,17 @@ function App() {
                 {busy === "playbook-save" ? <Loader2 size={16} className="spin" /> : <Save size={16} />}
                 Save playbook
               </button>
+              {playbookForm.id > 0 && (
+                <button
+                  type="button"
+                  className="button secondary inline"
+                  onClick={() => void downloadPlaybookYaml(playbookForm.id)}
+                  disabled={busy === "playbook-export"}
+                >
+                  {busy === "playbook-export" ? <Loader2 size={16} className="spin" /> : <Download size={16} />}
+                  Export YAML
+                </button>
+              )}
               {playbookForm.id > 0 && (
                 <button type="button" className="button danger inline" onClick={() => void deletePlaybook()} disabled={busy === "playbook-delete"}>
                   <Trash2 size={16} />
@@ -551,10 +649,16 @@ function App() {
                   <strong>{completedSteps}/{selectedSession.steps.length}</strong>
                   <span>steps touched</span>
                 </div>
-                <button type="button" className="button secondary inline" onClick={() => void downloadReport(selectedSession.id)} disabled={busy === "report"}>
-                  <FileText size={16} />
-                  Report
-                </button>
+                <div className="action-row">
+                  <button type="button" className="button secondary inline" onClick={() => void downloadReport(selectedSession.id)} disabled={busy === "report"}>
+                    {busy === "report" ? <Loader2 size={16} className="spin" /> : <FileText size={16} />}
+                    Markdown
+                  </button>
+                  <button type="button" className="button secondary inline" onClick={() => void downloadHtmlReport(selectedSession.id)} disabled={busy === "report-html"}>
+                    {busy === "report-html" ? <Loader2 size={16} className="spin" /> : <FileCode size={16} />}
+                    HTML
+                  </button>
+                </div>
               </div>
 
               <div className="step-list">

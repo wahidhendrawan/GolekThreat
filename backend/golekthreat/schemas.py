@@ -1,4 +1,5 @@
 from datetime import datetime
+from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -6,6 +7,8 @@ from .models import Role, SessionStatus, Severity, StepStatus
 
 TEXT = 20_000  # notes, instructions and similar free text
 QUERY = 50_000
+YAML_IMPORT_MAX_CHARS = 1_000_000  # one import request body
+IMPORT_MAX_PLAYBOOKS = 100  # playbooks per import request
 
 
 class LoginRequest(BaseModel):
@@ -104,6 +107,28 @@ class PlaybookRead(BaseModel):
     created_at: datetime
     steps: list[PlaybookStepRead]
     queries: list[PlaybookQueryRead]
+
+
+class PlaybookImportRequest(BaseModel):
+    """YAML document exported with GET /playbooks/export.yaml or written by hand."""
+
+    yaml: str = Field(min_length=1, max_length=YAML_IMPORT_MAX_CHARS)
+    on_conflict: Literal["fail", "skip", "update"] = "fail"
+    dry_run: bool = False
+
+
+class ImportedPlaybook(BaseModel):
+    slug: str
+    title: str
+    action: Literal["created", "updated", "skipped"]
+
+
+class PlaybookImportResult(BaseModel):
+    created: int
+    updated: int
+    skipped: int
+    dry_run: bool
+    playbooks: list[ImportedPlaybook]
 
 
 class HuntSessionCreate(BaseModel):
