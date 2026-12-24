@@ -32,7 +32,7 @@ The name combines **Golek** (Javanese/Indonesian for "search") with threat hunti
 | **🗺️ MITRE ATT&CK** | Generated catalog from official STIX data — map playbooks to techniques and track coverage |
 | **📊 ATT&CK Navigator Export** | Export coverage to MITRE ATT&CK Navigator JSON for visual gap analysis |
 | **📄 Report Generation** | Markdown reports for analyst handoff with findings and evidence |
-| **🐳 Docker Ready** | Full stack: React + FastAPI + Nginx + PostgreSQL 16 — one `docker compose up` |
+| **🐳 Docker Ready** | Full stack: React + FastAPI + Nginx + PostgreSQL 19 — one `docker compose up` |
 
 ---
 
@@ -65,7 +65,7 @@ Browser
   -> frontend: React + Vite served by unprivileged Nginx (host port 3000)
   -> /api proxy: Nginx forwards API requests
   -> api: FastAPI + SQLAlchemy (internal port 8000, bearer token required)
-  -> postgres: PostgreSQL 16 (internal only)
+  -> postgres: PostgreSQL 19 (internal only)
 ```
 
 See [docs/architecture.md](docs/architecture.md) for more detail.

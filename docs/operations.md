@@ -7,6 +7,27 @@ cp .env.example .env  # then set GOLEK_API_TOKEN and POSTGRES_PASSWORD
 docker compose up --build
 ```
 
+## Upgrading from PostgreSQL 16
+
+The stack now runs PostgreSQL 19. Since PostgreSQL 18 the official image stores
+data in a major-version-specific directory under `/var/lib/postgresql` (for 19,
+`/var/lib/postgresql/19/docker`) and mounts the volume there instead of at
+`/var/lib/postgresql/data`. A `postgres_data` volume created by the previous
+PostgreSQL 16 image is not read by PostgreSQL 19; the new image initialises an
+empty database in the same volume. Dump and restore the data when upgrading:
+
+```bash
+# On the previous PostgreSQL 16 checkout
+docker compose up -d postgres
+docker compose exec -T postgres pg_dump -U golek -d golekthreat > golekthreat.sql
+docker compose down
+
+# On this checkout with PostgreSQL 19
+docker compose up -d postgres
+docker compose exec -T postgres psql -U golek -d golekthreat < golekthreat.sql
+docker compose up --build
+```
+
 ## Useful Commands
 
 ```bash
