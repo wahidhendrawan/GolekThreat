@@ -246,3 +246,55 @@ class HuntRun(Base):
 
     schedule: Mapped[HuntSchedule] = relationship(back_populates="runs")
     session: Mapped[HuntSession | None] = relationship()
+
+
+class CaseHandoff(Base):
+    """An inbound ThreatDock case handoff and the hunt session it produced.
+
+    ``case_key`` is unique so a re-delivered webhook is idempotent: the stored case
+    trail is returned instead of creating a second session. The original envelope
+    is kept as JSON for audit, even if the linked session is later deleted.
+    """
+
+    __tablename__ = "case_handoffs"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    case_key: Mapped[str] = mapped_column(String(120), unique=True, index=True)
+    event: Mapped[str] = mapped_column(String(80), default="threatdock.case.handoff")
+    source: Mapped[str] = mapped_column(String(80), default="ThreatDock")
+    title: Mapped[str] = mapped_column(String(220))
+    destination: Mapped[str] = mapped_column(String(80), default="golekthreat")
+    severity: Mapped[str | None] = mapped_column(String(20), nullable=True)
+    playbook_id: Mapped[int | None] = mapped_column(
+        ForeignKey("playbooks.id", ondelete="SET NULL"), nullable=True
+    )
+    session_id: Mapped[int | None] = mapped_column(
+        ForeignKey("hunt_sessions.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    findings_total: Mapped[int] = mapped_column(Integer, default=0)
+    evidence_created: Mapped[int] = mapped_column(Integer, default=0)
+    evidence_skipped: Mapped[int] = mapped_column(Integer, default=0)
+    payload: Mapped[str] = mapped_column(Text)
+    payload_sha256: Mapped[str] = mapped_column(String(64))
+    received_by: Mapped[str] = mapped_column(String(120))
+    received_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=lambda: datetime.now(UTC)
+    )
+
+
+class SchedulerLease(Base):
+    """Short-lived database lease coordinating ``/schedules/tick`` across replicas.
+
+    Only the owner may release or renew a lease. If the owning process crashes the
+    row expires and another replica can take over; the per-schedule claim in
+    ``scheduling.tick_schedules`` is the second guard against duplicate runs.
+    """
+
+    __tablename__ = "scheduler_leases"
+
+    name: Mapped[str] = mapped_column(String(64), primary_key=True)
+    owner: Mapped[str] = mapped_column(String(120))
+    acquired_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=lambda: datetime.now(UTC)
+    )
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))

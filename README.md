@@ -32,8 +32,9 @@ The name combines **Golek** (Javanese/Indonesian for "search") with threat hunti
 | **🗺️ MITRE ATT&CK** | Generated catalog from official STIX data — map playbooks to techniques and track coverage |
 | **📊 ATT&CK Navigator Export** | Export coverage to MITRE ATT&CK Navigator JSON for visual gap analysis |
 | **📥 YAML Interchange** | Export one playbook or the whole library as versioned YAML; import with validation, dry-run preview, and skip/update conflict handling |
-| **⏰ Scheduled Hunts** | Run any playbook on a five-field cron schedule, trigger runs on demand, and keep run history with matched/evidence counters — in-process worker or external tick |
-| **🔌 Elasticsearch Adapter** | Execute `Elastic`/`Elasticsearch` queries from playbooks against an allowlisted cluster with timeout, result-size and SSRF limits; matching documents become evidence |
+| **⏰ Scheduled Hunts** | Run any playbook on a five-field cron schedule, trigger runs on demand, and keep run history with matched/evidence counters — in-process worker or external tick, coordinated across API replicas with a database lease |
+| **🔌 SIEM Adapters** | Execute `Elastic`/`Elasticsearch` queries against an allowlisted cluster and `Splunk`/`SPL` searches against an allowlisted Splunk management endpoint, each with timeout, result-size and SSRF limits; matching documents become evidence |
+| **🤝 ThreatDock Handoff** | Receive `threatdock.case.handoff` webhooks, validate the case envelope and `security-findings` v0.1 bundle, and idempotently create a hunt session plus evidence by `case_key` |
 | **📥 Security Findings Import** | Import `security-findings` v0.1 bundles (PagerWesi, KalaScan) as session evidence with full bundle validation, dry-run preview and idempotent re-import |
 | **📄 Report Generation** | Markdown reports and standalone, print-ready HTML reports (save as PDF) for analyst handoff |
 | **🐳 Docker Ready** | Full stack: React + FastAPI + Nginx + PostgreSQL 19 — one `docker compose up` |
@@ -50,6 +51,8 @@ The name combines **Golek** (Javanese/Indonesian for "search") with threat hunti
 - Export playbooks (one or the whole library) as YAML and import them with validation, a dry-run preview, and skip/update conflict handling.
 - Schedule playbooks on cron, run them manually or from a worker/external tick, and follow each run through its session, evidence and history.
 - Execute Elasticsearch queries from playbooks with a hard endpoint allowlist, no redirects, and timeout/size limits; matching documents are stored as evidence.
+- Execute Splunk searches with the same allowlist, no-redirect, read-only SPL and timeout/size boundaries; rows become evidence.
+- Receive ThreatDock case handoffs as validated, idempotent hunt sessions with imported findings evidence.
 - Import shared `security-findings` v0.1 bundles (PagerWesi, KalaScan) into a session as evidence, with validation, dry-run and duplicate skipping.
 - Generate Markdown and standalone HTML reports (print-ready for PDF) for analyst handoff.
 - **Export ATT&CK Navigator JSON** for visual gap analysis and coverage review.
@@ -76,6 +79,8 @@ Browser
   -> postgres: PostgreSQL 19 (internal only)
 
 api -> Elasticsearch (optional, allowlisted host only; outbound query adapter)
+api -> Splunk (optional, allowlisted host only; outbound search adapter)
+ThreatDock -> api (optional inbound case handoff webhook, bearer token required)
 ```
 
 See [docs/architecture.md](docs/architecture.md) for more detail.
@@ -114,12 +119,20 @@ Environment variables are documented in [.env.example](.env.example).
 - `GOLEK_SCHEDULER_ENABLED` (Compose default `true`) and
   `GOLEK_SCHEDULER_INTERVAL_SECONDS` (default `60`): the in-process scheduler
   that runs due hunt schedules. Set it to `false` when an external cron calls
-  `POST /schedules/tick`.
+  `POST /schedules/tick`. `GOLEK_SCHEDULER_LEASE_SECONDS` (default `300`)
+  bounds the database lease that serialises ticks across replicas.
 - `GOLEK_ELASTIC_URL`, `GOLEK_ELASTIC_ALLOWED_HOSTS`, `GOLEK_ELASTIC_API_KEY`
   and the related `GOLEK_ELASTIC_*` limits: optional Elasticsearch adapter.
   The URL must match an exact allowed `host`/`host:port`; the API key is never
   returned. The adapter is off while `GOLEK_ELASTIC_URL` is empty. All limits
   and examples are documented in [docs/integrations.md](docs/integrations.md).
+- `GOLEK_SPLUNK_URL`, `GOLEK_SPLUNK_ALLOWED_HOSTS`, `GOLEK_SPLUNK_TOKEN` and the
+  related `GOLEK_SPLUNK_*` limits: optional Splunk adapter. A read-only token is
+  sent as a bearer token and never returned. Splunk/SPL queries remain manual
+  work while `GOLEK_SPLUNK_URL` is empty.
+- `GOLEK_THREATDOCK_HANDOFF_TOKEN` (optional, at least 16 characters): dedicated
+  analyst-scoped bearer token accepted only by the ThreatDock handoff receiver.
+  The shared `GOLEK_API_TOKEN` or an analyst/admin user token also works.
 
 The frontend uses a same-origin `/api` proxy in Docker so it works from
 `localhost`, LAN IPs, and remote browser sessions without rebuilding for each host.
@@ -207,7 +220,7 @@ TOKEN=$(curl -s -X POST http://localhost:3000/api/auth/login -H 'Content-Type: a
 | DELETE | `/evidence/{id}` | analyst | Delete evidence |
 | GET | `/schedules` | viewer | List hunt schedules |
 | POST | `/schedules` | analyst | Create a cron schedule for a playbook |
-| POST | `/schedules/tick` | analyst | Run every due schedule once (external cron entry point) |
+| POST | `/schedules/tick` | analyst | Run every due schedule once (external cron entry point; DB-lease coordinated across replicas) |
 | GET | `/schedules/{id}` | viewer | Get a schedule with its playbook |
 | PATCH | `/schedules/{id}` | analyst | Update a schedule (full payload; changing cron/timezone/enabled recomputes `next_run_at`) |
 | DELETE | `/schedules/{id}` | analyst | Delete a schedule and its run history (sessions stay) |
@@ -215,6 +228,10 @@ TOKEN=$(curl -s -X POST http://localhost:3000/api/auth/login -H 'Content-Type: a
 | GET | `/schedules/{id}/runs` | viewer | Run history for a schedule |
 | GET | `/runs/{id}` | viewer | Get one run record |
 | GET | `/integrations/elasticsearch` | viewer | Elasticsearch endpoint, allowlist and limits (never the API key) |
+| GET | `/integrations/splunk` | viewer | Splunk endpoint, allowlist and limits (never the token) |
+| POST | `/integrations/threatdock/handoffs` | analyst or handoff token | Receive a `threatdock.case.handoff` webhook; idempotent by `case_key`, creates a session + evidence |
+| GET | `/integrations/threatdock/handoffs` | viewer | List received ThreatDock cases, newest first |
+| GET | `/integrations/threatdock/handoffs/{case_key}` | viewer | Get one received case with its stored envelope |
 | GET | `/coverage` | viewer | ATT&CK coverage stats |
 | GET | `/sessions/{id}/report.md` | viewer | Markdown report |
 | GET | `/sessions/{id}/report.html` | viewer | Standalone HTML report |
@@ -267,14 +284,14 @@ also accept a single playbook or a plain YAML list.
 - Imports are limited to 100 playbooks and 1,000,000 characters per request. YAML is
   loaded with the safe loader; custom tags and anchors/aliases are rejected.
 
-## Scheduled Hunts and Elasticsearch
+## Scheduled Hunts, Elasticsearch and Splunk
 
 A hunt schedule runs a playbook on a cron cadence and turns the playbook's
-`Elastic` / `Elasticsearch` queries into evidence from an allowlisted
-Elasticsearch cluster. Each run creates a normal hunt session plus a run record
-in history, so automated hunts use the same steps, evidence, reports and ATT&CK
-mapping as manual hunts. The web UI has a **Scheduled hunts** panel for creating,
-pausing, running and inspecting schedules and their run history.
+`Elastic`/`Elasticsearch` and `Splunk`/`SPL` queries into evidence from
+allowlisted SIEM endpoints. Each run creates a normal hunt session plus a run
+record in history, so automated hunts use the same steps, evidence, reports and
+ATT&CK mapping as manual hunts. The web UI has a **Scheduled hunts** panel for
+creating, pausing, running and inspecting schedules and their run history.
 
 ```bash
 TOKEN="$GOLEK_API_TOKEN"
@@ -298,26 +315,69 @@ curl -fsS -H "Authorization: Bearer $TOKEN" http://localhost:3000/api/schedules/
   (WIB); IANA names are not accepted, so schedules mean the same thing in every
   container.
 - **Worker vs external cron:** the API's in-process worker is enabled in Compose
-  (`GOLEK_SCHEDULER_ENABLED=true`, default 60s interval). For external cron or
-  multiple API replicas, disable it and call `POST /schedules/tick`; overlapping
-  ticks return `busy: true` instead of running a slot twice.
+  (`GOLEK_SCHEDULER_ENABLED=true`, default 60s interval). External cron can call
+  `POST /schedules/tick` instead. Ticks are safe across API replicas: a database
+  lease makes overlapping ticks return `busy: true` (default TTL
+  `GOLEK_SCHEDULER_LEASE_SECONDS=300`), and each due slot is claimed with a
+  conditional `next_run_at` update before it runs. You can keep the worker on
+  every replica or disable it and use one external cron.
 - **Run outcomes:** a run is `completed` or `failed` with `matched_total`,
-  `evidence_created`, `message` and `error`. If any Elasticsearch query fails,
-  no partial evidence is written and the session stays `running` for the
-  analyst. A playbook without Elastic queries still creates a session and
-  completes for manual execution.
+  `evidence_created`, `message` and `error`. If any query fails, no partial
+  evidence is written and the session stays `running` for the analyst. A
+  playbook without runnable queries still creates a session and completes for
+  manual execution.
 - **Elasticsearch safety:** the endpoint comes only from `GOLEK_ELASTIC_URL` and
   must match `GOLEK_ELASTIC_ALLOWED_HOSTS` exactly. Redirects and environment
   proxies are refused; the index pattern is allowlisted; queries are sent in a
   POST body and bounded by timeout, query length/count, result size and
   response size. `GOLEK_ELASTIC_API_KEY` is never returned by the API.
+- **Splunk safety:** the endpoint comes only from `GOLEK_SPLUNK_URL` and must
+  match `GOLEK_SPLUNK_ALLOWED_HOSTS` exactly. Redirects and environment proxies
+  are refused; one-shot SPL searches are sent as form data with a read-only
+  command denylist and bounded by timeout, query length/count, result count,
+  response size and lease/claim coordination. `GOLEK_SPLUNK_TOKEN` is sent as a
+  bearer token and never returned. Splunk/SPL queries remain manual work while
+  `GOLEK_SPLUNK_URL` is empty.
 - **Evidence:** each matching document becomes an evidence item titled
   `Elasticsearch: <index>/<_id>` with artifact `elasticsearch://<index>/<_id>`
+  (or `Splunk: <index>/<event id>` with artifact `splunk://<index>/<event id>`)
   and the query, lookback, total and JSON source excerpt in its note. Identical
   documents matched by two queries are stored once.
 
 The complete reference — cron syntax, all environment variables, safety
 boundaries, evidence mapping and limitations — is in
+[docs/integrations.md](docs/integrations.md).
+
+## Receiving ThreatDock Case Handoffs
+
+ThreatDock can deliver a triaged alert case to `POST /integrations/threatdock/handoffs`
+using its `threatdock.case.handoff` webhook. GolekThreat validates the case
+envelope and embedded `security-findings` v0.1 bundle, stores the case by unique
+`case_key` (so retries are idempotent) and creates a hunt session plus evidence
+for every finding.
+
+```bash
+curl -fsS -X POST -H "Authorization: Bearer $GOLEK_THREATDOCK_HANDOFF_TOKEN" \
+  -H 'Content-Type: application/json' --data @handoff.json \
+  http://localhost:3000/api/integrations/threatdock/handoffs
+
+curl -fsS -H "Authorization: Bearer $GOLEK_API_TOKEN" \
+  http://localhost:3000/api/integrations/threatdock/handoffs
+```
+
+- The first delivery returns `201` with `status: "created"`; a redelivery with
+  the same `case_key` returns `200` with `status: "duplicate"` and the original
+  session. The stored envelope remains in the case trail even if the session is
+  later deleted.
+- Configure `GOLEK_THREATDOCK_HANDOFF_TOKEN` (at least 16 characters) on
+  GolekThreat and the same value as ThreatDock's `GOLEKTHREAT_HANDOFF_TOKEN`; the
+  shared `GOLEK_API_TOKEN` or an analyst/admin user token also works. Viewer
+  tokens are refused.
+- The receiver reuses the same strict v0.1 bundle validation and evidence
+  mapping as `POST /sessions/{id}/evidence/import`, and auto-creates the
+  `threatdock-case-handoff` triage playbook once.
+
+The envelope, validation, idempotency and limitations are documented in
 [docs/integrations.md](docs/integrations.md).
 
 ## Importing security-findings Bundles
@@ -382,6 +442,8 @@ Source: https://github.com/mitre-attack/attack-stix-data
 - `evidence_items`: evidence notes and artifact references tied to sessions.
 - `hunt_schedules`: cron schedule, run parameters and `next_run_at`/`last_run_at` for a playbook.
 - `hunt_runs`: run history (`manual`/`scheduled`, `completed`/`failed`, matched/evidence counters, error) linked to a schedule and its session.
+- `case_handoffs`: received ThreatDock cases keyed by `case_key`, with the stored envelope and the linked session.
+- `scheduler_leases`: short-lived database lease rows coordinating `/schedules/tick` across API replicas.
 - `users` and `user_tokens`: accounts with a role, and their hashed login tokens.
 
 ## Roadmap
@@ -393,12 +455,14 @@ Source: https://github.com/mitre-attack/attack-stix-data
 - ✅ Shared API token authentication.
 - ✅ Per-user accounts and RBAC (viewer, analyst, admin).
 - ✅ Playbook import/export as YAML.
-- ✅ Scheduled hunt automation with cron backend, run history and a bounded worker.
+- ✅ Scheduled hunt automation with cron backend, run history, a bounded worker and multi-replica lease coordination.
 - ✅ Report export to HTML (print-ready; save as PDF from the browser).
 - ⬜ Detection rule attachment and validation workflows.
 - ✅ Elasticsearch query adapter (first SIEM integration; allowlisted and bounded).
+- ✅ Splunk query adapter (second SIEM integration; allowlisted, read-only SPL and bounded).
+- ✅ ThreatDock case handoff receiver (validated envelope + `security-findings` bundle; idempotent).
 - ✅ Import `security-findings` v0.1 bundles (PagerWesi, KalaScan) as evidence.
-- ⬜ Additional SIEM/EDR query adapters (Splunk, Sentinel, EDR APIs, …).
+- ⬜ Additional SIEM/EDR query adapters (Sentinel, EDR APIs, …).
 - ⬜ Multi-tenant/workspace support.
 - ⬜ Velociraptor integration for live endpoint hunting.
 

@@ -2,7 +2,7 @@ import asyncio
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 
-from fastapi import APIRouter, Depends, FastAPI, HTTPException, Request, Response
+from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy import inspect, text
 from sqlalchemy.orm import Session
@@ -14,6 +14,7 @@ from .auth import (
     clear_login_failures,
     create_user,
     current_principal,
+    handoff_principal,
     issue_token,
     locked_until,
     record_login_failure,
@@ -23,6 +24,13 @@ from .auth import (
 from .config import settings
 from .db import Base, SessionLocal, engine, get_db
 from .elastic import elastic_integration_status
+from .handoffs import (
+    ThreatDockHandoffEnvelope,
+    get_handoff,
+    handoff_payload,
+    list_handoffs,
+    receive_handoff,
+)
 from .models import Role, User
 from .reports import render_html_report
 from .scheduling import (
@@ -63,6 +71,10 @@ from .schemas import (
     SecurityFindingsImportResult,
     SessionStepRead,
     SessionStepUpdate,
+    SplunkIntegrationRead,
+    ThreatDockHandoffDetail,
+    ThreatDockHandoffRead,
+    ThreatDockHandoffResult,
     UserCreate,
     UserRead,
 )
@@ -87,6 +99,7 @@ from .services import (
     update_session,
     update_session_step,
 )
+from .splunk import splunk_integration_status
 from .yaml_io import YAML_MEDIA_TYPE, export_filename, parse_playbooks_yaml, render_playbooks_yaml
 
 
@@ -131,6 +144,9 @@ app = FastAPI(
 # Every route except /health and /auth/login needs a signed-in user or the shared API token.
 # Reading needs the viewer role, hunting the analyst role, playbook deletion and users admin.
 router = APIRouter(dependencies=[Depends(require_role(Role.viewer))])
+# The ThreatDock receiver authenticates with its own dependency so a dedicated
+# handoff token only grants access to the webhook route (see auth.handoff_principal).
+handoff_router = APIRouter()
 analyst = Depends(require_role(Role.analyst))
 admin = Depends(require_role(Role.admin))
 
@@ -348,6 +364,34 @@ def api_elasticsearch_status() -> dict:
     return elastic_integration_status(settings)
 
 
+@router.get("/integrations/splunk", response_model=SplunkIntegrationRead)
+def api_splunk_status() -> dict:
+    """Show the Splunk allowlist and bounds (never the API token)."""
+    return splunk_integration_status(settings)
+
+
+@router.get("/integrations/threatdock/handoffs", response_model=list[ThreatDockHandoffRead])
+def api_list_threatdock_handoffs(
+    limit: int = Query(default=100, ge=1, le=500),
+    db: Session = Depends(get_db),
+) -> list:
+    """List received ThreatDock cases, newest first (metadata only)."""
+    return list_handoffs(db, limit=limit)
+
+
+@router.get(
+    "/integrations/threatdock/handoffs/{case_key}",
+    response_model=ThreatDockHandoffDetail,
+)
+def api_get_threatdock_handoff(case_key: str, db: Session = Depends(get_db)) -> dict:
+    """Show one received ThreatDock case, including the stored envelope."""
+    handoff = get_handoff(db, case_key)
+    return {
+        **ThreatDockHandoffRead.model_validate(handoff).model_dump(),
+        "payload": handoff_payload(handoff),
+    }
+
+
 @router.get("/schedules", response_model=list[HuntScheduleRead])
 def api_list_schedules(db: Session = Depends(get_db)) -> list:
     return list_schedules(db)
@@ -435,4 +479,27 @@ def api_report_html(session_id: int, db: Session = Depends(get_db)) -> Response:
     )
 
 
+@handoff_router.post(
+    "/integrations/threatdock/handoffs",
+    response_model=ThreatDockHandoffResult,
+    status_code=201,
+)
+def api_receive_threatdock_handoff(
+    payload: ThreatDockHandoffEnvelope,
+    response: Response,
+    principal: Principal = Depends(handoff_principal),
+    db: Session = Depends(get_db),
+) -> ThreatDockHandoffResult:
+    """Receive a ``threatdock.case.handoff`` webhook and create/return its case."""
+    handoff, duplicate = receive_handoff(db, payload, principal)
+    if duplicate:
+        response.status_code = 200
+    base = ThreatDockHandoffRead.model_validate(handoff)
+    return ThreatDockHandoffResult(
+        **base.model_dump(),
+        status="duplicate" if duplicate else "created",
+    )
+
+
 app.include_router(router)
+app.include_router(handoff_router)
