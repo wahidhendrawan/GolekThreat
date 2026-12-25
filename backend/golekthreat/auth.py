@@ -136,26 +136,56 @@ def _unauthorized() -> HTTPException:
     )
 
 
-def current_principal(
-    credentials: HTTPAuthorizationCredentials | None = Depends(HTTPBearer(auto_error=False)),
-    db: Session = Depends(get_db),
-) -> Principal:
-    if credentials is None:
-        raise _unauthorized()
-    token = credentials.credentials
+def _principal_for_token(token: str, db: Session) -> Principal | None:
     # Compare bytes: compare_digest raises TypeError on non-ASCII str.
     if secrets.compare_digest(token.encode(), settings.golek_api_token.encode()):
         return Principal(username="api-token", role=Role.admin)
     digest = token_hash(token)
     row = db.query(UserToken).filter(UserToken.token_hash == digest).first()
     if row is None:
-        raise _unauthorized()
+        return None
     if datetime.now(UTC) - _as_utc(row.created_at) > TOKEN_MAX_AGE:
         revoke_token(db, digest)
-        raise _unauthorized()
+        return None
     return Principal(
         username=row.user.username, role=row.user.role, user_id=row.user.id, token_hash=digest
     )
+
+
+def current_principal(
+    credentials: HTTPAuthorizationCredentials | None = Depends(HTTPBearer(auto_error=False)),
+    db: Session = Depends(get_db),
+) -> Principal:
+    if credentials is None:
+        raise _unauthorized()
+    principal = _principal_for_token(credentials.credentials, db)
+    if principal is None:
+        raise _unauthorized()
+    return principal
+
+
+def handoff_principal(
+    credentials: HTTPAuthorizationCredentials | None = Depends(HTTPBearer(auto_error=False)),
+    db: Session = Depends(get_db),
+) -> Principal:
+    """Authenticate the ThreatDock handoff webhook.
+
+    Accepts the optional dedicated handoff token (analyst scope, receiver only), the
+    shared API token or an analyst/admin user token. Viewer tokens are refused
+    because a handoff creates a session and evidence.
+    """
+    if credentials is None:
+        raise _unauthorized()
+    token = credentials.credentials
+    configured = settings.golek_threatdock_handoff_token
+    if configured and secrets.compare_digest(token.encode(), configured.encode()):
+        return Principal(username="threatdock-handoff", role=Role.analyst)
+    principal = _principal_for_token(token, db)
+    if principal is None:
+        raise _unauthorized()
+    if ROLE_RANK[principal.role] < ROLE_RANK[Role.analyst]:
+        raise HTTPException(status_code=403, detail=f"Requires the {Role.analyst.value} role")
+    return principal
 
 
 def require_role(minimum: Role):

@@ -323,6 +323,44 @@ class ElasticIntegrationRead(BaseModel):
     error: str | None = None
 
 
+class SplunkIntegrationRead(BaseModel):
+    configured: bool
+    endpoint: str | None
+    allowed_hosts: list[str]
+    timeout_seconds: float
+    max_results: int
+    max_queries_per_run: int
+    max_query_chars: int
+    max_response_bytes: int
+    error: str | None = None
+
+
+class ThreatDockHandoffRead(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    case_key: str
+    source: str
+    title: str
+    destination: str
+    severity: str | None
+    playbook_id: int | None
+    session_id: int | None
+    findings_total: int
+    evidence_created: int
+    evidence_skipped: int
+    received_by: str
+    received_at: datetime
+
+
+class ThreatDockHandoffResult(ThreatDockHandoffRead):
+    status: Literal["created", "duplicate"]
+
+
+class ThreatDockHandoffDetail(ThreatDockHandoffRead):
+    payload: dict[str, Any]
+
+
 class SecurityFindingsImportRequest(BaseModel):
     """A security-findings v0.1 bundle to import as evidence on a session."""
 

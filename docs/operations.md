@@ -88,7 +88,7 @@ curl -fsS -H "Authorization: Bearer $TOKEN" \
 The HTML report has no scripts or external assets, so it opens offline and can be
 printed or saved as PDF from a browser. The web UI has the same download buttons.
 
-## Scheduled Hunts and Elasticsearch
+## Scheduled Hunts, Elasticsearch and Splunk
 
 Set the optional variables in `.env`, then recreate the API container so they
 are picked up (`docker compose up -d --build api`):
@@ -97,6 +97,8 @@ are picked up (`docker compose up -d --build api`):
 # Built-in worker (Compose default: enabled, 60s)
 GOLEK_SCHEDULER_ENABLED=true
 GOLEK_SCHEDULER_INTERVAL_SECONDS=60
+# Database lease coordinating ticks across API replicas (seconds)
+GOLEK_SCHEDULER_LEASE_SECONDS=300
 
 # Optional Elasticsearch adapter; leave GOLEK_ELASTIC_URL empty to disable it
 GOLEK_ELASTIC_URL=https://es.example.internal:9200
@@ -105,6 +107,16 @@ GOLEK_ELASTIC_API_KEY=<elasticsearch-api-key>
 GOLEK_ELASTIC_INDEX=logs-*
 GOLEK_ELASTIC_TIMEOUT_SECONDS=10
 GOLEK_ELASTIC_MAX_RESULTS=100
+
+# Optional Splunk adapter; leave GOLEK_SPLUNK_URL empty to keep Splunk/SPL queries manual
+GOLEK_SPLUNK_URL=https://splunk.example.internal:8089
+GOLEK_SPLUNK_ALLOWED_HOSTS=splunk.example.internal:8089
+GOLEK_SPLUNK_TOKEN=<read-only-splunk-token>
+GOLEK_SPLUNK_TIMEOUT_SECONDS=10
+GOLEK_SPLUNK_MAX_RESULTS=100
+
+# Optional dedicated token for the ThreatDock case handoff receiver
+GOLEK_THREATDOCK_HANDOFF_TOKEN=<at-least-16-characters>
 ```
 
 The endpoint is only ever read from configuration. `GOLEK_ELASTIC_ALLOWED_HOSTS`
@@ -118,6 +130,8 @@ Check the effective settings without exposing the key:
 ```bash
 curl -fsS -H "Authorization: Bearer $GOLEK_API_TOKEN" \
   http://localhost:3000/api/integrations/elasticsearch
+curl -fsS -H "Authorization: Bearer $GOLEK_API_TOKEN" \
+  http://localhost:3000/api/integrations/splunk
 ```
 
 Create a schedule for a playbook (the seeded `gt-lat-001-admin-share` playbook
@@ -145,7 +159,7 @@ completes but leaves the session `running` for manual execution.
 
 ### External cron instead of the in-process worker
 
-For multiple API replicas or if you prefer cron to own the timing:
+For an external cron (or if you prefer cron to own the timing):
 
 ```dotenv
 GOLEK_SCHEDULER_ENABLED=false
@@ -158,9 +172,26 @@ Then call the tick endpoint at least as often as the shortest schedule interval:
 ```
 
 The response looks like `{"now": "...", "busy": false, "ran": 1, "runs": [...]}`.
-`busy: true` means another tick is still running. A tick starts at most 20 due
-schedules and advances `next_run_at` before executing, so a slow run is not
-started twice and missed slots are not replayed in a burst.
+`busy: true` means another tick is still running, on this replica or another
+one. A tick starts at most 20 due schedules, claims each slot with a
+conditional `next_run_at` update and advances it before executing, so a slow
+run is not started twice and missed slots are not replayed in a burst.
+
+### Multiple API replicas
+
+`/schedules/tick` (and the in-process worker, which calls the same function) is
+safe with several API replicas:
+
+- A database lease in `scheduler_leases` serialises ticks. The owner renews it
+  before each due schedule and releases it when the tick ends;
+  `GOLEK_SCHEDULER_LEASE_SECONDS` (default 300, 10–3600) bounds how long a
+  crashed replica can hold it.
+- Each due slot is also claimed with a conditional update of `next_run_at`, so
+  even a lease expiry during a long tick cannot make two replicas run the same
+  slot. A replica that finds a slot already claimed skips it.
+- You can keep the in-process worker enabled on every replica, or disable it
+  and point one external cron at any replica. Both patterns are supported and
+  can be combined.
 
 ### Troubleshooting a run
 
@@ -173,10 +204,45 @@ started twice and missed slots are not replayed in a burst.
 | `Elasticsearch request timed out after ...` | raise `GOLEK_ELASTIC_TIMEOUT_SECONDS` or narrow the query/lookback |
 | `Playbook has N Elasticsearch queries; the limit is ...` | reduce queries or raise `GOLEK_ELASTIC_MAX_QUERIES_PER_RUN` |
 | `Elasticsearch response exceeded the ...-byte limit` | page/size is too large; lower `max_results` or raise `GOLEK_ELASTIC_MAX_RESPONSE_BYTES` |
+| `Splunk is not configured...` (run message, not an error) | `GOLEK_SPLUNK_URL` is empty; the run completed with the session left for manual work |
+| `GOLEK_SPLUNK_URL host ... is not in GOLEK_SPLUNK_ALLOWED_HOSTS` | URL and allowlist do not match exactly (port too) |
+| `GOLEK_SPLUNK_TOKEN is not set...` | set `GOLEK_SPLUNK_TOKEN` to a Splunk authentication token |
+| `Splunk returned HTTP 401/403` | token invalid, expired or lacks search permissions |
+| `Splunk request timed out after ...` | raise `GOLEK_SPLUNK_TIMEOUT_SECONDS` or narrow the SPL/lookback |
+| `Invalid Splunk query: SPL command '...' is not allowed` | remove the refused SPL command; use a read-only search query |
+| `Splunk returned only preview results...` | the search did not finish; narrow it or raise the timeout |
+| `Playbook has N Splunk queries; the limit is ...` | reduce queries or raise `GOLEK_SPLUNK_MAX_QUERIES_PER_RUN` |
+| `Splunk response exceeded the ...-byte limit` | lower `max_results` or raise `GOLEK_SPLUNK_MAX_RESPONSE_BYTES` |
 
 The API logs the scheduler's summary (`Scheduled hunts: N run(s) started`) and
 unexpected failures. Run records, including `error`, are available through the
 API and are preserved when the schedule exists.
+
+### Receiving ThreatDock case handoffs
+
+Point ThreatDock's GolekThreat webhook at
+`https://<golekthreat-host>/api/integrations/threatdock/handoffs` and set its
+`GOLEKTHREAT_HANDOFF_TOKEN` to the same value as
+`GOLEK_THREATDOCK_HANDOFF_TOKEN` (or to the shared `GOLEK_API_TOKEN` or an
+analyst token if you do not use a dedicated token). A successful delivery
+creates a hunt session and evidence:
+
+```bash
+curl -fsS -X POST -H "Authorization: Bearer $GOLEK_THREATDOCK_HANDOFF_TOKEN" \
+  -H 'Content-Type: application/json' --data @handoff.json \
+  http://localhost:3000/api/integrations/threatdock/handoffs
+
+# Inspect received cases (metadata, then the stored envelope)
+curl -fsS -H "Authorization: Bearer $GOLEK_API_TOKEN" \
+  http://localhost:3000/api/integrations/threatdock/handoffs
+curl -fsS -H "Authorization: Bearer $GOLEK_API_TOKEN" \
+  http://localhost:3000/api/integrations/threatdock/handoffs/TD-20261224-A1B2C3
+```
+
+The first delivery returns `201` with `status: "created"`; redelivering the same
+`case_key` returns `200` with `status: "duplicate"` and the original session.
+See [integrations.md](integrations.md) for the envelope, validation and
+mapping.
 
 ### Importing `security-findings` bundles
 
@@ -209,8 +275,13 @@ docker compose up --build
 - Use a dedicated, read-only Elasticsearch API key and keep
   `GOLEK_ELASTIC_ALLOWED_HOSTS` to the exact cluster host:port. Do not put
   credentials in `GOLEK_ELASTIC_URL`; they are rejected.
-- Run one API replica with the in-process scheduler, or disable it and use one
-  external cron calling `/schedules/tick`. For multiple replicas, add
-  cross-process locking or a dedicated worker.
+- Use a dedicated, read-only Splunk authentication token and keep
+  `GOLEK_SPLUNK_ALLOWED_HOSTS` to the exact management host:port. Do not put
+  credentials in `GOLEK_SPLUNK_URL`; they are rejected.
+- Use `GOLEK_THREATDOCK_HANDOFF_TOKEN` for the handoff receiver instead of
+  sharing `GOLEK_API_TOKEN` with ThreatDock, and send handoffs over HTTPS.
+- Multiple API replicas are supported: ticks coordinate through the database
+  lease and conditional slot claims. Review `GOLEK_SCHEDULER_LEASE_SECONDS` if
+  runs can take longer than its default.
 - Configure backups and recovery testing.
 - Add audit logging for playbook/session/evidence changes.

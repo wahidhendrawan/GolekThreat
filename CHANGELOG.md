@@ -4,6 +4,30 @@ All notable changes to GolekThreat are documented here.
 
 ## Unreleased
 
+- Added the ThreatDock case handoff receiver: `POST /integrations/threatdock/handoffs`
+  accepts the `threatdock.case.handoff` envelope around a `security-findings` v0.1
+  bundle, validates both, and creates one hunt session plus findings evidence per
+  `case_key`. Deliveries are idempotent by `case_key` (`200` on a duplicate, `201`
+  on creation), the envelope is kept as a case trail, and an optional dedicated
+  `GOLEK_THREATDOCK_HANDOFF_TOKEN` limits ThreatDock to an analyst-scoped receiver
+  route. `GET /integrations/threatdock/handoffs` and
+  `GET /integrations/threatdock/handoffs/{case_key}` expose the case trail.
+- Added the second SIEM adapter: playbook queries on the `Splunk`/`SPL` platform run
+  as bounded one-shot searches against an allowlisted Splunk management endpoint
+  (`GOLEK_SPLUNK_URL` + exact `GOLEK_SPLUNK_ALLOWED_HOSTS`, bearer
+  `GOLEK_SPLUNK_TOKEN`). The adapter refuses redirects and env proxies, rejects
+  side-effect SPL commands (`script`, `delete`, `collect`, `outputlookup`, `rest`,
+  `sendemail`, …), validates query length/count, and enforces timeout, `max_count`,
+  `max_time`, response-size and result caps; rows become evidence with
+  `splunk://<index>/<event id>` artifact references. Unconfigured Splunk queries
+  remain manual, so existing playbooks keep working. `GET /integrations/splunk`
+  reports configuration without the token.
+- Scheduled ticks now coordinate across API replicas: `/schedules/tick` acquires a
+  short-lived `scheduler_leases` row (`GOLEK_SCHEDULER_LEASE_SECONDS`, default 300)
+  and each due schedule is claimed with a conditional `next_run_at` update before
+  its session/run rows are created. Concurrent ticks report `busy: true`; a lease
+  that expires during a long tick cannot cause the same slot to run twice. Both the
+  in-process worker and external cron are safe with several API replicas.
 - Added scheduled hunts: `POST /schedules`, `GET/PATCH/DELETE /schedules/{id}`,
   `POST /schedules/{id}/run`, `GET /schedules/{id}/runs`, `GET /runs/{id}` and
   `POST /schedules/tick`. Schedules use a dependency-free five-field cron parser
